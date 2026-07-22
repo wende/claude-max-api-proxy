@@ -99,6 +99,27 @@ export class ClaudeSubprocess extends EventEmitter {
    */
   async start(prompt: string, options: SubprocessOptions): Promise<void> {
     const args = this.buildArgs(options);
+
+    // Extract <system>...</system> blocks from prompt and forward via --append-system-prompt.
+    // This makes Hermes profile personas actually take effect (otherwise they'd just be
+    // wrapped inside the user message and Claude would respond as its default identity).
+    const systemMatch = prompt.match(/<system>\n?([\s\S]*?)\n?<\/system>/g);
+    if (systemMatch) {
+      const systemContent = systemMatch
+        .map(m => m.replace(/^<system>\n?/, '').replace(/\n?<\/system>$/, ''))
+        .join('\n\n')
+        .trim();
+      if (systemContent) {
+        const idx = args.indexOf('--append-system-prompt');
+        if (idx >= 0 && idx + 1 < args.length) {
+          args[idx + 1] = systemContent + '\n\n---\n\n' + args[idx + 1];
+        } else {
+          args.push('--append-system-prompt', systemContent);
+        }
+      }
+      // Strip the system blocks from the user prompt so they aren't shown twice
+      prompt = prompt.replace(/<system>\n?[\s\S]*?\n?<\/system>\n*/g, '').trim();
+    }
     const timeout = options.timeout || DEFAULT_TIMEOUT;
 
     return new Promise((resolve, reject) => {
@@ -193,7 +214,6 @@ export class ClaudeSubprocess extends EventEmitter {
   private buildArgs(options: SubprocessOptions): string[] {
     const args = [
       "--print", // Non-interactive mode
-      "--dangerously-skip-permissions", // Skip permission prompts
       "--output-format",
       "stream-json", // JSON streaming output
       "--verbose", // Required for stream-json
@@ -201,6 +221,10 @@ export class ClaudeSubprocess extends EventEmitter {
       "--model",
       options.model, // Model alias (opus/sonnet/haiku)
       "--no-session-persistence", // Don't save sessions
+      "--permission-mode",
+      "acceptEdits", // Auto-approve edit/write operations
+      "--allowed-tools",
+      "Read Bash Edit Write Grep Glob WebFetch WebSearch Task TodoWrite NotebookEdit", // Pre-approve safe tools so agents don't block on prompts
       "--append-system-prompt",
       OPENCLAW_TOOL_MAPPING_PROMPT,
       // Prompt is passed via stdin (avoids E2BIG on large inputs)
