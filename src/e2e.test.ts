@@ -10,7 +10,11 @@
 
 import { describe, it, before, after } from "node:test";
 import assert from "node:assert/strict";
+import { readdirSync, existsSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
 import { startServer, stopServer } from "./server/index.js";
+import { verifyClaude } from "./subprocess/manager.js";
 import type { Server } from "http";
 import type { AddressInfo } from "net";
 
@@ -25,7 +29,34 @@ let server: Server;
 // Longer timeout — Claude CLI can take a while
 const TEST_TIMEOUT = 120_000;
 
+async function assertClaudeAuth(): Promise<void> {
+  const cli = await verifyClaude();
+  if (!cli.ok) {
+    console.error(`\nERROR: Claude CLI unavailable — ${cli.error}`);
+    console.error("  Install: npm install -g @anthropic-ai/claude-code\n");
+    process.exit(1);
+  }
+
+  const hasApiKey = Boolean(process.env.ANTHROPIC_API_KEY);
+  const sessionsDir = join(homedir(), ".claude", "sessions");
+  const hasSessions =
+    existsSync(sessionsDir) && readdirSync(sessionsDir).length > 0;
+
+  if (!hasApiKey && !hasSessions) {
+    console.error("\nERROR: Claude CLI is not authenticated.");
+    console.error("  Option A — OAuth login: run `claude login`");
+    console.error(
+      "  Option B — API key: export ANTHROPIC_API_KEY=sk-... (add to ~/.bashrc, then source it)"
+    );
+    console.error(
+      "  Note: npm test does not source ~/.bashrc — export the key in the same shell before running.\n"
+    );
+    process.exit(1);
+  }
+}
+
 before(async () => {
+  await assertClaudeAuth();
   server = await startServer({ port: 0 });
   const addr = server.address() as AddressInfo;
   baseUrl = `http://127.0.0.1:${addr.port}`;
