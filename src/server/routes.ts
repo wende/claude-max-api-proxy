@@ -417,3 +417,24 @@ export function handleHealth(_req: Request, res: Response): void {
     timestamp: new Date().toISOString(),
   });
 }
+
+/**
+ * Handle GET /stats
+ *
+ * Process memory and uptime stats for external monitoring.
+ * All memory values in MB.
+ */
+export function handleStats(_req: Request, res: Response): void {
+  const mem = process.memoryUsage();
+  const toMB = (bytes: number) => Math.round(bytes / 1024 / 1024 * 10) / 10;
+  res.json({
+    timestamp: new Date().toISOString(),
+    uptime_seconds: Math.floor(process.uptime()),
+    memory_mb: {
+      rss: toMB(mem.rss),
+      heap_used: toMB(mem.heapUsed),
+      heap_total: toMB(mem.heapTotal),
+      external: toMB(mem.external),
+    },
+  });
+}

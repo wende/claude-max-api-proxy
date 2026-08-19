@@ -6,7 +6,7 @@
 
 import express, { Express, Request, Response, NextFunction } from "express";
 import { createServer, Server } from "http";
-import { handleChatCompletions, handleModels, handleHealth } from "./routes.js";
+import { handleChatCompletions, handleModels, handleHealth, handleStats } from "./routes.js";
 
 export interface ServerConfig {
   port: number;
@@ -72,6 +72,7 @@ function createApp(): Express {
 
   // Routes
   app.get("/health", handleHealth);
+  app.get("/stats", handleStats);
   app.get("/v1/models", handleModels);
   app.post("/v1/chat/completions", handleChatCompletions);
 
