@@ -85,6 +85,14 @@ export function cliResultToOpenai(
     message.tool_calls = toolCalls;
   }
 
+  // When Claude runs internal tool calls, usage.input_tokens may be 0 on the
+  // final result turn. modelUsage aggregates across all turns and is reliable.
+  const modelUsageValues = Object.values(result.modelUsage || {});
+  const promptTokens = result.usage?.input_tokens
+    || modelUsageValues.reduce((s, m) => s + (m.inputTokens || 0), 0);
+  const completionTokens = result.usage?.output_tokens
+    || modelUsageValues.reduce((s, m) => s + (m.outputTokens || 0), 0);
+
   return {
     id: `chatcmpl-${requestId}`,
     object: "chat.completion",
@@ -98,10 +106,9 @@ export function cliResultToOpenai(
       },
     ],
     usage: {
-      prompt_tokens: result.usage?.input_tokens || 0,
-      completion_tokens: result.usage?.output_tokens || 0,
-      total_tokens:
-        (result.usage?.input_tokens || 0) + (result.usage?.output_tokens || 0),
+      prompt_tokens: promptTokens,
+      completion_tokens: completionTokens,
+      total_tokens: promptTokens + completionTokens,
     },
   };
 }
