@@ -12,7 +12,7 @@ import {
   cliResultToOpenai,
   createDoneChunk,
 } from "../adapter/cli-to-openai.js";
-import { getSession, setSession, clearSession } from "../subprocess/session-store.js";
+import { getSession, setSession, clearSession, rotateIfExhausted, markSuccess } from "../subprocess/session-store.js";
 import type { OpenAIChatRequest, OpenAIToolCall } from "../types/openai.js";
 import type { ClaudeCliAssistant, ClaudeCliResult, ClaudeCliStreamEvent } from "../types/claude-cli.js";
 
@@ -341,22 +341,41 @@ async function handleStreamingResponse(
         setSession(sessionCtx.sessionKey, cliInput.sessionId, sessionCtx.messageCount);
       }
       if (!res.writableEnded) {
-        // Tool-only responses produce no text deltas; emit placeholder so bridge
-        // never receives empty content (causes retry loop in Hermes threads)
         if (!hasEmittedText) {
-          console.warn(`[Streaming] Tool-only response for ${requestId} — injecting placeholder`);
-          const placeholderChunk = {
-            id: `chatcmpl-${requestId}`,
-            object: "chat.completion.chunk",
-            created: Math.floor(Date.now() / 1000),
-            model: lastModel,
-            choices: [{
-              index: 0,
-              delta: { role: "assistant", content: "[Processing tool calls]" },
-              finish_reason: null,
-            }],
-          };
-          res.write(`data: ${JSON.stringify(placeholderChunk)}\n\n`);
+          const rotated = sessionCtx.sessionKey ? rotateIfExhausted(sessionCtx.sessionKey) : false;
+          if (rotated) {
+            console.warn(`[Streaming] Context exhaustion on ${sessionCtx.sessionKey} — session rotated`);
+            const resetChunk = {
+              id: `chatcmpl-${requestId}`,
+              object: "chat.completion.chunk",
+              created: Math.floor(Date.now() / 1000),
+              model: lastModel,
+              choices: [{
+                index: 0,
+                delta: { role: "assistant", content: "⟳ Context window reset. Starting fresh." },
+                finish_reason: null,
+              }],
+            };
+            res.write(`data: ${JSON.stringify(resetChunk)}\n\n`);
+          } else {
+            // Tool-only responses produce no text deltas; emit placeholder so bridge
+            // never receives empty content (causes retry loop in Hermes threads)
+            console.warn(`[Streaming] Tool-only response for ${requestId} — injecting placeholder`);
+            const placeholderChunk = {
+              id: `chatcmpl-${requestId}`,
+              object: "chat.completion.chunk",
+              created: Math.floor(Date.now() / 1000),
+              model: lastModel,
+              choices: [{
+                index: 0,
+                delta: { role: "assistant", content: "[Processing tool calls]" },
+                finish_reason: null,
+              }],
+            };
+            res.write(`data: ${JSON.stringify(placeholderChunk)}\n\n`);
+          }
+        } else {
+          if (sessionCtx.sessionKey) markSuccess(sessionCtx.sessionKey);
         }
         // Send final done chunk with finish_reason and usage data
         const doneChunk = createDoneChunk(requestId, lastModel);
@@ -470,21 +489,39 @@ async function handleStreamingResponse(
             res.write(`data: ${JSON.stringify(placeholderChunk)}\n\n`);
           }
         } else if (!isComplete && !hasEmittedText) {
-          // Process exited cleanly but result event never fired (e.g. context
-          // saturation silent exit). Emit placeholder to prevent empty-content event.
-          console.warn(`[Streaming] Silent exit on empty turn ${requestId} — injecting placeholder`);
-          const placeholderChunk = {
-            id: `chatcmpl-${requestId}`,
-            object: "chat.completion.chunk",
-            created: Math.floor(Date.now() / 1000),
-            model: lastModel,
-            choices: [{
-              index: 0,
-              delta: { role: "assistant", content: "[Processing complete]" },
-              finish_reason: null,
-            }],
-          };
-          res.write(`data: ${JSON.stringify(placeholderChunk)}\n\n`);
+          // Process exited cleanly but result event never fired — the primary
+          // context-saturation signal. Apply the circuit breaker so repeated
+          // silent exits rotate the session after N empties.
+          const rotated = sessionCtx.sessionKey ? rotateIfExhausted(sessionCtx.sessionKey) : false;
+          if (rotated) {
+            console.warn(`[Streaming] Context exhaustion (silent exit) on ${sessionCtx.sessionKey} — session rotated`);
+            const resetChunk = {
+              id: `chatcmpl-${requestId}`,
+              object: "chat.completion.chunk",
+              created: Math.floor(Date.now() / 1000),
+              model: lastModel,
+              choices: [{
+                index: 0,
+                delta: { role: "assistant", content: "⟳ Context window reset. Starting fresh." },
+                finish_reason: null,
+              }],
+            };
+            res.write(`data: ${JSON.stringify(resetChunk)}\n\n`);
+          } else {
+            console.warn(`[Streaming] Silent exit on empty turn ${requestId} — injecting placeholder`);
+            const placeholderChunk = {
+              id: `chatcmpl-${requestId}`,
+              object: "chat.completion.chunk",
+              created: Math.floor(Date.now() / 1000),
+              model: lastModel,
+              choices: [{
+                index: 0,
+                delta: { role: "assistant", content: "[Processing complete]" },
+                finish_reason: null,
+              }],
+            };
+            res.write(`data: ${JSON.stringify(placeholderChunk)}\n\n`);
+          }
         }
         const closeDoneChunk = createDoneChunk(requestId, lastModel);
         res.write(`data: ${JSON.stringify(closeDoneChunk)}\n\n`);
