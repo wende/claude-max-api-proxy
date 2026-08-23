@@ -5,9 +5,10 @@
  * Uses spawn() instead of exec() to prevent shell injection vulnerabilities.
  */
 
-import { spawn, ChildProcess } from "child_process";
+import { spawn, spawnSync, ChildProcess } from "child_process";
 import { EventEmitter } from "events";
 import fs from "fs/promises";
+import { readFileSync } from "fs";
 import path from "path";
 import type {
   ClaudeCliMessage,
@@ -26,23 +27,39 @@ import {
 } from "../types/claude-cli.js";
 import type { ClaudeModel } from "../adapter/openai-to-cli.js";
 
+const DEFAULT_TIMEOUT = 900000; // 15 minutes
+
+/**
+ * Detect authentication/authorization failures from CLI stderr or exit codes.
+ * The CLI surfaces expired OAuth tokens as 401/authentication_error text on
+ * stderr (there is no structured error type in stream-json), so we match the
+ * known signatures.
+ */
+export function isAuthError(stderr: string, exitCode: number | null): boolean {
+  if (exitCode === 401) return true;
+  const text = stderr.toLowerCase();
+  return (
+    text.includes("authentication_error") ||
+    text.includes("authentication failed") ||
+    (text.includes("401") && text.includes("unauthorized")) ||
+    text.includes("oauth token has expired") ||
+    text.includes("token expired") ||
+    text.includes("invalid oauth token") ||
+    (text.includes("not logged in") && text.includes("claude")) ||
+    text.includes("please run /login") ||
+    text.includes("please run claude auth login")
+  );
+}
+
 export interface SubprocessOptions {
   model: ClaudeModel;
   sessionId?: string;
+  /** Resume an existing persisted session (sessionId) instead of creating a new one */
+  resume?: boolean;
   cwd?: string;
   timeout?: number;
 }
 
-export interface SubprocessEvents {
-  message: (msg: ClaudeCliMessage) => void;
-  assistant: (msg: ClaudeCliAssistant) => void;
-  result: (result: ClaudeCliResult) => void;
-  error: (error: Error) => void;
-  close: (code: number | null) => void;
-  raw: (line: string) => void;
-}
-
-const DEFAULT_TIMEOUT = 900000; // 15 minutes
 
 /**
  * System prompt appended to Claude CLI to map OpenClaw tool names to Claude Code equivalents.
@@ -88,9 +105,111 @@ const OPENCLAW_TOOL_MAPPING_PROMPT = [
   "Run `openclaw skills list --eligible --json` to see all available skills.",
 ].join("\n");
 
+/**
+ * Resolve the real Claude CLI binary to spawn.
+ *
+ * On Windows, the global `claude` command is an npm shim (`claude.cmd`) that
+ * just execs a bundled `claude.exe`. Running the shim requires `shell: true`,
+ * which routes our argv through cmd.exe — and cmd.exe treats characters our
+ * appended system prompt legitimately contains (`<`, `>`, `(`, `)`, `&`) as
+ * redirection/grouping/chaining operators, corrupting the argument list that
+ * follows (notably `--session-id`/`--resume`, which silently stop working).
+ * Resolving straight to the `.exe` lets us spawn with `shell: false` and
+ * skip cmd.exe entirely. Falls back to the shim (with shell:true) if the
+ * `.exe` can't be located.
+ */
+let resolvedClaudeBin: { bin: string; shell: boolean } | null = null;
+
+function resolveClaudeBin(): { bin: string; shell: boolean } {
+  if (process.env.CLAUDE_BIN) {
+    // Environment overrides are intentionally not cached. This lets callers
+    // temporarily select a binary without contaminating later resolutions.
+    return { bin: process.env.CLAUDE_BIN, shell: false };
+  }
+
+  if (resolvedClaudeBin) return resolvedClaudeBin;
+
+  if (process.platform === "win32") {
+    try {
+      const where = spawnSync("where.exe", ["claude"], { encoding: "utf8" });
+      const shimPath = (where.stdout || "")
+        .split(/\r?\n/)
+        .map((p) => p.trim())
+        .find((p) => p.toLowerCase().endsWith(".cmd"));
+
+      if (shimPath) {
+        const shimDir = path.dirname(shimPath);
+        const shimContent = readFileSync(shimPath, "utf8");
+        const match = shimContent.match(/"%dp0%\\(.+?\.exe)"/i);
+        if (match) {
+          const exePath = path.join(shimDir, match[1]);
+          resolvedClaudeBin = { bin: exePath, shell: false };
+          return resolvedClaudeBin;
+        }
+      }
+    } catch {
+      // Fall through to shim fallback below
+    }
+
+    resolvedClaudeBin = { bin: "claude", shell: true };
+    return resolvedClaudeBin;
+  }
+
+  resolvedClaudeBin = { bin: "claude", shell: false };
+  return resolvedClaudeBin;
+}
+
+/**
+ * Kill a process and its full descendant tree.
+ *
+ * `ChildProcess.kill()` only signals the direct child. On Windows this is
+ * insufficient because the Claude CLI spawns its own subprocesses (e.g. for
+ * Bash tool calls) that aren't part of a job object — killing just the
+ * parent leaves them running in the background even after a client
+ * disconnect or timeout. `taskkill /T` walks the whole tree instead.
+ */
+function killProcessTree(
+  child: ChildProcess,
+  signal: NodeJS.Signals = "SIGTERM"
+): boolean {
+  const pid = child.pid;
+  if (!pid) return false;
+
+  if (process.platform === "win32") {
+    const taskkill = process.env.SystemRoot
+      ? path.join(process.env.SystemRoot, "System32", "taskkill.exe")
+      : "taskkill.exe";
+    const result = spawnSync(taskkill, ["/PID", String(pid), "/T", "/F"], {
+      stdio: "ignore",
+      windowsHide: true,
+    });
+    if (!result.error && result.status === 0) {
+      return true;
+    }
+
+    // If taskkill could not be started or rejected the request, still make a
+    // best-effort attempt to stop the managed root process. This must not be
+    // reported as a successful tree termination: descendants may still be
+    // running, and callers must remain able to retry.
+    try {
+      child.kill(signal);
+    } catch {}
+    return false;
+  }
+
+  try {
+    return child.kill(signal);
+  } catch {
+    // Process may have already exited
+    return false;
+  }
+}
+
 export class ClaudeSubprocess extends EventEmitter {
   private process: ChildProcess | null = null;
   private buffer: string = "";
+  private stderrBuffer: string = "";
+  private exitCode: number | null = null;
   private timeoutId: NodeJS.Timeout | null = null;
   private isKilled: boolean = false;
 
@@ -121,26 +240,25 @@ export class ClaudeSubprocess extends EventEmitter {
       prompt = prompt.replace(/<system>\n?[\s\S]*?\n?<\/system>\n*/g, '').trim();
     }
     const timeout = options.timeout || DEFAULT_TIMEOUT;
+    if (process.env.DEBUG_SUBPROCESS) {
+      console.error(`[Subprocess] args: ${JSON.stringify(args)}`);
+      console.error(`[Subprocess] prompt: ${prompt.slice(0, 200)}`);
+    }
 
     return new Promise((resolve, reject) => {
       try {
         // Use spawn() for security - no shell interpretation
-        this.process = spawn(process.env.CLAUDE_BIN || "claude", args, {
+        const { bin, shell } = resolveClaudeBin();
+        this.process = spawn(bin, args, {
           cwd: options.cwd || process.cwd(),
           env: Object.fromEntries(
             Object.entries(process.env).filter(([k]) => k !== "CLAUDECODE")
           ),
           stdio: ["pipe", "pipe", "pipe"],
+          shell,
         });
 
-        // Set timeout
-        this.timeoutId = setTimeout(() => {
-          if (!this.isKilled) {
-            this.isKilled = true;
-            this.process?.kill("SIGTERM");
-            this.emit("error", new Error(`Request timed out after ${timeout}ms`));
-          }
-        }, timeout);
+        this.armTimeout(timeout);
 
         // Handle spawn errors (e.g., claude not found)
         this.process.on("error", (err) => {
@@ -174,10 +292,12 @@ export class ClaudeSubprocess extends EventEmitter {
           this.processBuffer();
         });
 
-        // Capture stderr for debugging
+        // Capture stderr for debugging and auth-error detection
         this.process.stderr?.on("data", (chunk: Buffer) => {
           const errorText = chunk.toString().trim();
           if (errorText) {
+            // Keep a bounded tail (4 KB) - enough for error signatures
+            this.stderrBuffer = (this.stderrBuffer + errorText + "\n").slice(-4096);
             // Don't emit as error unless it's actually an error
             // Claude CLI may write debug info to stderr
             if (process.env.DEBUG_SUBPROCESS) {
@@ -188,6 +308,7 @@ export class ClaudeSubprocess extends EventEmitter {
 
         // Handle process close
         this.process.on("close", (code) => {
+          this.exitCode = code;
           if (process.env.DEBUG_SUBPROCESS) {
             console.error(`[Subprocess] Process closed with code: ${code}`);
           }
@@ -234,8 +355,17 @@ export class ClaudeSubprocess extends EventEmitter {
       // Prompt is passed via stdin (avoids E2BIG on large inputs)
     ];
 
-    if (options.sessionId) {
+    if (options.sessionId && options.resume) {
+      // Continue a previously persisted session — avoids replaying full history
+      args.push("--resume", options.sessionId);
+    } else if (options.sessionId) {
+      // First turn for this session key — create it under a known ID so we
+      // can --resume it on subsequent turns
       args.push("--session-id", options.sessionId);
+    } else {
+      // No stable session key (e.g. request.user missing) — don't leave
+      // orphaned session files behind
+      args.push("--no-session-persistence");
     }
 
     return args;
@@ -303,10 +433,33 @@ export class ClaudeSubprocess extends EventEmitter {
    */
   kill(signal: NodeJS.Signals = "SIGTERM"): void {
     if (!this.isKilled && this.process) {
-      this.isKilled = true;
       this.clearTimeout();
-      this.process.kill(signal);
+      this.isKilled = killProcessTree(this.process, signal);
     }
+  }
+
+  /**
+   * True if the subprocess failed due to an authentication problem
+   * (expired OAuth token, logged out). Check after "close"/"error".
+   */
+  hasAuthError(): boolean {
+    return isAuthError(this.stderrBuffer, this.exitCode);
+  }
+
+  /**
+   * Arm the request timeout. Kept narrow so tests can deterministically re-arm
+   * the production timeout behavior after their fixture process tree is ready.
+   */
+  private armTimeout(timeout: number): void {
+    this.clearTimeout();
+    this.timeoutId = setTimeout(() => {
+      if (!this.isKilled) {
+        if (this.process) {
+          this.isKilled = killProcessTree(this.process, "SIGTERM");
+        }
+        this.emit("error", new Error(`Request timed out after ${timeout}ms`));
+      }
+    }, timeout);
   }
 
   /**
@@ -322,7 +475,8 @@ export class ClaudeSubprocess extends EventEmitter {
  */
 export async function verifyClaude(): Promise<{ ok: boolean; error?: string; version?: string }> {
   return new Promise((resolve) => {
-    const proc = spawn(process.env.CLAUDE_BIN || "claude", ["--version"], { stdio: "pipe" });
+    const { bin, shell } = resolveClaudeBin();
+    const proc = spawn(bin, ["--version"], { stdio: "pipe", shell });
     let output = "";
 
     proc.stdout?.on("data", (chunk: Buffer) => {

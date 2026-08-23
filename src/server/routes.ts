@@ -7,13 +7,85 @@
 import type { Request, Response } from "express";
 import { v4 as uuidv4 } from "uuid";
 import { ClaudeSubprocess } from "../subprocess/manager.js";
-import { openaiToCli } from "../adapter/openai-to-cli.js";
+import { openaiToCli, openaiToCliDelta } from "../adapter/openai-to-cli.js";
 import {
   cliResultToOpenai,
   createDoneChunk,
 } from "../adapter/cli-to-openai.js";
+import { getSession, setSession, clearSession } from "../subprocess/session-store.js";
 import type { OpenAIChatRequest, OpenAIToolCall } from "../types/openai.js";
 import type { ClaudeCliAssistant, ClaudeCliResult, ClaudeCliStreamEvent } from "../types/claude-cli.js";
+
+/**
+ * User-facing guidance when the Claude CLI's OAuth session has expired.
+ * Returned as a normal assistant message instead of a raw 500 so the user
+ * sees actionable steps directly in their chat client.
+ */
+const AUTH_EXPIRED_MESSAGE = [
+  "Die Claude-Anmeldung auf dem Server ist abgelaufen – Anfragen sind derzeit nicht moeglich.",
+  "",
+  "Neuanmeldung direkt ueber die Admin-API (kein Server-Zugriff noetig):",
+  "1. `POST /admin/relogin/start` (mit Admin-Key) – die Antwort enthaelt eine Login-URL.",
+  "2. URL im Browser oeffnen und die Anmeldung bestaetigen.",
+  "3. Den angezeigten Code per `POST /admin/relogin/complete` zurueckschicken.",
+  "4. Danach funktioniert dieser Chat sofort wieder – die neuen Tokens liegen persistent im Volume.",
+  "",
+  "Details: siehe DOCKER.md, Abschnitt 'Re-Login ohne Container-Zugriff'.",
+].join("\n");
+
+/** Build an OpenAI-style assistant message body (non-streaming) */
+function authExpiredResponse(requestId: string, model: string) {
+  return {
+    id: `chatcmpl-${requestId}`,
+    object: "chat.completion",
+    created: Math.floor(Date.now() / 1000),
+    model,
+    choices: [
+      {
+        index: 0,
+        message: { role: "assistant", content: AUTH_EXPIRED_MESSAGE },
+        finish_reason: "stop",
+      },
+    ],
+    usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+  };
+}
+
+interface SessionContext {
+  sessionKey: string | undefined;
+  resume: boolean;
+  messageCount: number;
+}
+
+/**
+ * Resolve CLI input for a request, resuming a persisted Claude CLI session
+ * when we have one for this `request.user` key instead of replaying the
+ * full message history on every turn.
+ */
+function resolveCliInput(body: OpenAIChatRequest): {
+  cliInput: ReturnType<typeof openaiToCli>;
+  sessionKey: string | undefined;
+  resume: boolean;
+} {
+  // Session resume requires a stable per-client identifier. Without `user`
+  // we have no way to distinguish callers, so skip resume entirely rather
+  // than fall back to a shared key that would cross-contaminate unrelated
+  // conversations.
+  const sessionKey = body.user;
+  const existing = sessionKey ? getSession(sessionKey) : undefined;
+
+  if (existing) {
+    const cliInput = openaiToCliDelta(body, existing.messageCount);
+    cliInput.sessionId = existing.claudeSessionId;
+    return { cliInput, sessionKey, resume: true };
+  }
+
+  const cliInput = openaiToCli(body);
+  if (sessionKey) {
+    cliInput.sessionId = uuidv4(); // pin a known ID so we can --resume it later
+  }
+  return { cliInput, sessionKey, resume: false };
+}
 
 /**
  * Handle POST /v1/chat/completions
@@ -41,14 +113,15 @@ export async function handleChatCompletions(
       return;
     }
 
-    // Convert to CLI input format
-    const cliInput = openaiToCli(body);
+    // Convert to CLI input format, resuming a persisted session when we have one
+    const { cliInput, sessionKey, resume } = resolveCliInput(body);
     const subprocess = new ClaudeSubprocess();
+    const sessionCtx: SessionContext = { sessionKey, resume, messageCount: body.messages.length };
 
     if (stream) {
-      await handleStreamingResponse(req, res, subprocess, cliInput, requestId);
+      await handleStreamingResponse(req, res, subprocess, cliInput, requestId, sessionCtx);
     } else {
-      await handleNonStreamingResponse(res, subprocess, cliInput, requestId);
+      await handleNonStreamingResponse(res, subprocess, cliInput, requestId, sessionCtx);
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : "Unknown error";
@@ -86,7 +159,8 @@ async function handleStreamingResponse(
   res: Response,
   subprocess: ClaudeSubprocess,
   cliInput: ReturnType<typeof openaiToCli>,
-  requestId: string
+  requestId: string,
+  sessionCtx: SessionContext
 ): Promise<void> {
   // Set SSE headers
   res.setHeader("Content-Type", "text/event-stream");
@@ -142,7 +216,13 @@ async function handleStreamingResponse(
     // Handle streaming content deltas
     subprocess.on("content_delta", (event: ClaudeCliStreamEvent) => {
       const delta = event.event.delta;
-      const text = (delta?.type === "text_delta" && delta.text) || "";
+      let text = (delta?.type === "text_delta" && delta.text) || "";
+      // CLI surfaces auth failures as plain text on stdout in some failure
+      // modes - replace with actionable guidance
+      if (text && subprocess.hasAuthError()) {
+        // error/close handlers emit the guidance exactly once
+        return;
+      }
       if (text && !res.writableEnded) {
         const chunk = {
           id: `chatcmpl-${requestId}`,
@@ -242,6 +322,9 @@ async function handleStreamingResponse(
 
     subprocess.on("result", (result: ClaudeCliResult) => {
       isComplete = true;
+      if (sessionCtx.sessionKey && cliInput.sessionId) {
+        setSession(sessionCtx.sessionKey, cliInput.sessionId, sessionCtx.messageCount);
+      }
       if (!res.writableEnded) {
         // Tool-only responses produce no text deltas; emit placeholder so bridge
         // never receives empty content (causes retry loop in Hermes threads)
@@ -283,6 +366,28 @@ async function handleStreamingResponse(
 
     subprocess.on("error", (error: Error) => {
       console.error("[Streaming] Error:", error.message);
+      // Resume may have failed (e.g. stale/missing session) — drop it so the
+      // next turn self-heals with a fresh full-history session
+      if (sessionCtx.resume && sessionCtx.sessionKey) {
+        clearSession(sessionCtx.sessionKey);
+      }
+      if (subprocess.hasAuthError()) {
+        console.error("[Auth] Claude CLI authentication expired - user notified in chat");
+        if (!res.writableEnded) {
+          const chunk = {
+            id: `chatcmpl-${requestId}`,
+            object: "chat.completion.chunk",
+            created: Math.floor(Date.now() / 1000),
+            model: lastModel,
+            choices: [{ index: 0, delta: { role: "assistant", content: AUTH_EXPIRED_MESSAGE }, finish_reason: null }],
+          };
+          res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+          res.write("data: [DONE]\n\n");
+          res.end();
+        }
+        resolve();
+        return;
+      }
       if (!res.writableEnded) {
         // Guard: ensure at least one content chunk is emitted so Hermes never
         // receives empty content (which triggers a retry loop in agent threads).
@@ -312,6 +417,9 @@ async function handleStreamingResponse(
 
     subprocess.on("close", (code: number | null) => {
       // Subprocess exited - ensure response is closed
+      if (code !== 0 && !isComplete && sessionCtx.resume && sessionCtx.sessionKey) {
+        clearSession(sessionCtx.sessionKey);
+      }
       if (!res.writableEnded) {
         if (code !== 0 && !isComplete) {
           // Abnormal exit without result — guard against empty content before
@@ -360,6 +468,7 @@ async function handleStreamingResponse(
     subprocess.start(cliInput.prompt, {
       model: cliInput.model,
       sessionId: cliInput.sessionId,
+      resume: sessionCtx.resume,
     }).catch((err: Error) => {
       // Spawn failure (e.g. ENOENT) — res.flushHeaders() was already called so
       // res.headersSent is true and the outer catch can't send a JSON error.
@@ -397,7 +506,8 @@ async function handleNonStreamingResponse(
   res: Response,
   subprocess: ClaudeSubprocess,
   cliInput: ReturnType<typeof openaiToCli>,
-  requestId: string
+  requestId: string,
+  sessionCtx: SessionContext
 ): Promise<void> {
   return new Promise((resolve) => {
     let finalResult: ClaudeCliResult | null = null;
@@ -425,6 +535,15 @@ async function handleNonStreamingResponse(
 
     subprocess.on("error", (error: Error) => {
       console.error("[NonStreaming] Error:", error.message);
+      if (sessionCtx.resume && sessionCtx.sessionKey) {
+        clearSession(sessionCtx.sessionKey);
+      }
+      if (subprocess.hasAuthError()) {
+        console.error("[Auth] Claude CLI authentication expired - user notified in chat");
+        res.json(authExpiredResponse(requestId, "claude-sonnet-4"));
+        resolve();
+        return;
+      }
       res.status(500).json({
         error: {
           message: error.message,
@@ -437,15 +556,28 @@ async function handleNonStreamingResponse(
 
     subprocess.on("close", (code: number | null) => {
       if (finalResult) {
+        if (sessionCtx.sessionKey && cliInput.sessionId) {
+          setSession(sessionCtx.sessionKey, cliInput.sessionId, sessionCtx.messageCount);
+        }
         res.json(cliResultToOpenai(finalResult, requestId));
-      } else if (!res.headersSent) {
-        res.status(500).json({
-          error: {
-            message: `Claude CLI exited with code ${code} without response`,
-            type: "server_error",
-            code: null,
-          },
-        });
+      } else {
+        if (sessionCtx.resume && sessionCtx.sessionKey) {
+          clearSession(sessionCtx.sessionKey);
+        }
+        if (!res.headersSent) {
+          if (subprocess.hasAuthError()) {
+            console.error("[Auth] Claude CLI authentication expired - user notified in chat");
+            res.json(authExpiredResponse(requestId, "claude-sonnet-4"));
+          } else {
+            res.status(500).json({
+              error: {
+                message: `Claude CLI exited with code ${code} without response`,
+                type: "server_error",
+                code: null,
+              },
+            });
+          }
+        }
       }
       resolve();
     });
@@ -455,6 +587,7 @@ async function handleNonStreamingResponse(
       .start(cliInput.prompt, {
         model: cliInput.model,
         sessionId: cliInput.sessionId,
+        resume: sessionCtx.resume,
       })
       .catch((error) => {
         res.status(500).json({
@@ -482,6 +615,8 @@ export function handleModels(_req: Request, res: Response): void {
     "claude-sonnet-4",
     "claude-sonnet-4-5",
     "claude-sonnet-4-6",
+    "claude-sonnet-5",
+    "claude-opus-5",
     "claude-haiku-4",
     "claude-haiku-4-5",
   ];
