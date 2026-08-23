@@ -345,7 +345,6 @@ export class ClaudeSubprocess extends EventEmitter {
       "--include-partial-messages", // Enable streaming chunks
       "--model",
       options.model, // Model alias (opus/sonnet/haiku)
-      "--no-session-persistence", // Don't save sessions
       "--permission-mode",
       "acceptEdits", // Auto-approve edit/write operations
       "--allowed-tools",
