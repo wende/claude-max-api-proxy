@@ -6,7 +6,7 @@
 
 import type { Request, Response } from "express";
 import { v4 as uuidv4 } from "uuid";
-import { ClaudeSubprocess } from "../subprocess/manager.js";
+import { ClaudeSubprocess, acquireSlot, releaseSlot, activeCount, maxConcurrent } from "../subprocess/manager.js";
 import { openaiToCli, openaiToCliDelta } from "../adapter/openai-to-cli.js";
 import {
   cliResultToOpenai,
@@ -100,6 +100,19 @@ export async function handleChatCompletions(
   const body = req.body as OpenAIChatRequest;
   const stream = body.stream === true;
 
+  // Acquire a concurrency slot before headers are flushed — must happen here
+  // so a 429 can be returned as a proper JSON response (not a garbled SSE stream).
+  if (!acquireSlot()) {
+    res.status(429).set("Retry-After", "5").json({
+      error: {
+        message: "Too many concurrent requests",
+        type: "rate_limit_error",
+        code: "concurrency_limit",
+      },
+    });
+    return;
+  }
+
   try {
     // Validate request
     if (!body.messages || !Array.isArray(body.messages) || body.messages.length === 0) {
@@ -136,6 +149,8 @@ export async function handleChatCompletions(
         },
       });
     }
+  } finally {
+    releaseSlot();
   }
 }
 
@@ -677,5 +692,7 @@ export function handleStats(_req: Request, res: Response): void {
       heap_total: toMB(mem.heapTotal),
       external: toMB(mem.external),
     },
+    active_subprocesses: activeCount(),
+    max_concurrent: maxConcurrent(),
   });
 }

@@ -29,6 +29,37 @@ import type { ClaudeModel } from "../adapter/openai-to-cli.js";
 
 const DEFAULT_TIMEOUT = 900000; // 15 minutes
 
+// ---------------------------------------------------------------------------
+// Concurrency limiter — sync semaphore for subprocess slots
+// ---------------------------------------------------------------------------
+
+const _maxConcurrent = parseInt(process.env.MAX_CONCURRENT_SUBPROCESSES ?? "8", 10);
+let _activeCount = 0;
+
+/** Synchronously acquire a subprocess slot. Returns true if acquired, false if at capacity. */
+export function acquireSlot(): boolean {
+  if (_activeCount < _maxConcurrent) {
+    _activeCount++;
+    return true;
+  }
+  return false;
+}
+
+/** Release a previously acquired slot. */
+export function releaseSlot(): void {
+  if (_activeCount > 0) _activeCount--;
+}
+
+/** Current number of active subprocess slots in use. */
+export function activeCount(): number {
+  return _activeCount;
+}
+
+/** Configured maximum concurrent subprocesses. */
+export function maxConcurrent(): number {
+  return _maxConcurrent;
+}
+
 /**
  * Detect authentication/authorization failures from CLI stderr or exit codes.
  * The CLI surfaces expired OAuth tokens as 401/authentication_error text on
