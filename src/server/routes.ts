@@ -421,6 +421,21 @@ async function handleStreamingResponse(
         clearSession(sessionCtx.sessionKey);
       }
       if (!res.writableEnded) {
+        if (subprocess.hasAuthError()) {
+          console.error("[Auth] Claude CLI authentication expired - user notified in chat");
+          const chunk = {
+            id: `chatcmpl-${requestId}`,
+            object: "chat.completion.chunk",
+            created: Math.floor(Date.now() / 1000),
+            model: lastModel,
+            choices: [{ index: 0, delta: { role: "assistant", content: AUTH_EXPIRED_MESSAGE }, finish_reason: null }],
+          };
+          res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+          res.write("data: [DONE]\n\n");
+          res.end();
+          resolve();
+          return;
+        }
         if (code !== 0 && !isComplete) {
           // Abnormal exit without result — guard against empty content before
           // emitting the error payload (close path was uncovered by Option A fix).
