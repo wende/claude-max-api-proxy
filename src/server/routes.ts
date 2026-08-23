@@ -243,6 +243,23 @@ async function handleStreamingResponse(
     subprocess.on("result", (result: ClaudeCliResult) => {
       isComplete = true;
       if (!res.writableEnded) {
+        // Tool-only responses produce no text deltas; emit placeholder so bridge
+        // never receives empty content (causes retry loop in Hermes threads)
+        if (!hasEmittedText) {
+          console.warn(`[Streaming] Tool-only response for ${requestId} — injecting placeholder`);
+          const placeholderChunk = {
+            id: `chatcmpl-${requestId}`,
+            object: "chat.completion.chunk",
+            created: Math.floor(Date.now() / 1000),
+            model: lastModel,
+            choices: [{
+              index: 0,
+              delta: { role: "assistant", content: "[Processing tool calls]" },
+              finish_reason: null,
+            }],
+          };
+          res.write(`data: ${JSON.stringify(placeholderChunk)}\n\n`);
+        }
         // Send final done chunk with finish_reason and usage data
         const doneChunk = createDoneChunk(requestId, lastModel);
         if (result.usage) {

@@ -24,6 +24,7 @@ export function cliToOpenaiChunk(
   isFirst: boolean = false
 ): OpenAIChatChunk {
   const text = extractTextContent(message);
+  const hasToolUse = message.message.content.some((c) => c.type === "tool_use");
 
   return {
     id: `chatcmpl-${requestId}`,
@@ -35,7 +36,7 @@ export function cliToOpenaiChunk(
         index: 0,
         delta: {
           role: isFirst ? "assistant" : undefined,
-          content: text,
+          content: text || (hasToolUse ? "[Processing tool calls]" : ""),
         },
         finish_reason: message.message.stop_reason ? "stop" : null,
       },
@@ -77,7 +78,7 @@ export function cliResultToOpenai(
 
   const message: OpenAIChatResponse["choices"][0]["message"] = {
     role: "assistant",
-    content: result.result,
+    content: result.result || "[Processing tool calls]",
   };
 
   if (toolCalls && toolCalls.length > 0) {
