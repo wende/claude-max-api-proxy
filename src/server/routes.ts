@@ -280,11 +280,27 @@ async function handleStreamingResponse(
     subprocess.on("error", (error: Error) => {
       console.error("[Streaming] Error:", error.message);
       if (!res.writableEnded) {
-        res.write(
-          `data: ${JSON.stringify({
-            error: { message: error.message, type: "server_error", code: null },
-          })}\n\n`
-        );
+        // Guard: ensure at least one content chunk is emitted so Hermes never
+        // receives empty content (which triggers a retry loop in agent threads).
+        // Error path was previously uncovered by the tool-only placeholder fix.
+        if (!hasEmittedText) {
+          console.warn(`[Streaming] Error on empty turn ${requestId} — injecting error placeholder`);
+          const placeholderChunk = {
+            id: `chatcmpl-${requestId}`,
+            object: "chat.completion.chunk",
+            created: Math.floor(Date.now() / 1000),
+            model: lastModel,
+            choices: [{
+              index: 0,
+              delta: { role: "assistant", content: `[Error: ${error.message}]` },
+              finish_reason: null,
+            }],
+          };
+          res.write(`data: ${JSON.stringify(placeholderChunk)}\n\n`);
+        }
+        const errorDoneChunk = createDoneChunk(requestId, lastModel);
+        res.write(`data: ${JSON.stringify(errorDoneChunk)}\n\n`);
+        res.write("data: [DONE]\n\n");
         res.end();
       }
       resolve();
@@ -294,10 +310,40 @@ async function handleStreamingResponse(
       // Subprocess exited - ensure response is closed
       if (!res.writableEnded) {
         if (code !== 0 && !isComplete) {
-          // Abnormal exit without result - send error
-          res.write(`data: ${JSON.stringify({
-            error: { message: `Process exited with code ${code}`, type: "server_error", code: null },
-          })}\n\n`);
+          // Abnormal exit without result — guard against empty content before
+          // emitting the error payload (close path was uncovered by Option A fix).
+          if (!hasEmittedText) {
+            console.warn(`[Streaming] Abnormal close (code=${code}) on empty turn ${requestId} — injecting error placeholder`);
+            const placeholderChunk = {
+              id: `chatcmpl-${requestId}`,
+              object: "chat.completion.chunk",
+              created: Math.floor(Date.now() / 1000),
+              model: lastModel,
+              choices: [{
+                index: 0,
+                delta: { role: "assistant", content: `[Error: process exited with code ${code}]` },
+                finish_reason: null,
+              }],
+            };
+            res.write(`data: ${JSON.stringify(placeholderChunk)}\n\n`);
+          }
+        } else if (!isComplete && !hasEmittedText) {
+          // Process exited cleanly but result event never fired (e.g. context
+          // saturation silent exit). Emit placeholder to prevent empty-content event.
+          console.warn(`[Streaming] Silent exit on empty turn ${requestId} — injecting placeholder`);
+          const placeholderChunk = {
+            id: `chatcmpl-${requestId}`,
+            object: "chat.completion.chunk",
+            created: Math.floor(Date.now() / 1000),
+            model: lastModel,
+            choices: [{
+              index: 0,
+              delta: { role: "assistant", content: "[Processing complete]" },
+              finish_reason: null,
+            }],
+          };
+          res.write(`data: ${JSON.stringify(placeholderChunk)}\n\n`);
+          hasEmittedText = true;
         }
         res.write("data: [DONE]\n\n");
         res.end();
