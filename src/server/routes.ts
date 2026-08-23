@@ -343,8 +343,9 @@ async function handleStreamingResponse(
             }],
           };
           res.write(`data: ${JSON.stringify(placeholderChunk)}\n\n`);
-          hasEmittedText = true;
         }
+        const closeDoneChunk = createDoneChunk(requestId, lastModel);
+        res.write(`data: ${JSON.stringify(closeDoneChunk)}\n\n`);
         res.write("data: [DONE]\n\n");
         res.end();
       }
@@ -355,9 +356,32 @@ async function handleStreamingResponse(
     subprocess.start(cliInput.prompt, {
       model: cliInput.model,
       sessionId: cliInput.sessionId,
-    }).catch((err) => {
-      console.error("[Streaming] Subprocess start error:", err);
-      reject(err);
+    }).catch((err: Error) => {
+      // Spawn failure (e.g. ENOENT) — res.flushHeaders() was already called so
+      // res.headersSent is true and the outer catch can't send a JSON error.
+      // Handle it here to avoid leaking the SSE connection.
+      console.error("[Streaming] Subprocess start error:", err.message);
+      if (!res.writableEnded) {
+        if (!hasEmittedText) {
+          const placeholderChunk = {
+            id: `chatcmpl-${requestId}`,
+            object: "chat.completion.chunk",
+            created: Math.floor(Date.now() / 1000),
+            model: lastModel,
+            choices: [{
+              index: 0,
+              delta: { role: "assistant", content: `[Error: ${err.message}]` },
+              finish_reason: null,
+            }],
+          };
+          res.write(`data: ${JSON.stringify(placeholderChunk)}\n\n`);
+        }
+        const spawnErrDoneChunk = createDoneChunk(requestId, lastModel);
+        res.write(`data: ${JSON.stringify(spawnErrDoneChunk)}\n\n`);
+        res.write("data: [DONE]\n\n");
+        res.end();
+      }
+      resolve();
     });
   });
 }
