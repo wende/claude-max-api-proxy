@@ -305,7 +305,10 @@ export class ClaudeSubprocess extends EventEmitter {
           }
         });
 
-        // Pass prompt via stdin to avoid E2BIG on large inputs
+        // Pass prompt via stdin to avoid E2BIG on large inputs.
+        // Suppress EPIPE: fast-exit subprocesses (e.g. mock binaries in tests)
+        // may close their stdin end before we finish writing.
+        this.process.stdin?.on("error", () => {});
         this.process.stdin?.write(prompt);
         this.process.stdin?.end();
 

@@ -151,6 +151,9 @@ export async function stopServer(): Promise<void> {
   }
 
   return new Promise((resolve, reject) => {
+    // Forcefully close all idle/keep-alive connections so server.close()
+    // resolves promptly instead of waiting indefinitely for clients to close.
+    serverInstance!.closeAllConnections();
     serverInstance!.close((err) => {
       if (err) {
         reject(err);
