@@ -6,7 +6,7 @@
 
 import type { Request, Response } from "express";
 import { v4 as uuidv4 } from "uuid";
-import { ClaudeSubprocess, acquireSlot, releaseSlot, activeCount, maxConcurrent } from "../subprocess/manager.js";
+import { ClaudeSubprocess, acquireSlot, releaseSlot, activeCount, queueDepth, maxConcurrent, slotWaitTimeoutMs, maxQueueDepth, rejectedCount } from "../subprocess/manager.js";
 import { openaiToCli, openaiToCliDelta } from "../adapter/openai-to-cli.js";
 import {
   cliResultToOpenai,
@@ -100,12 +100,13 @@ export async function handleChatCompletions(
   const body = req.body as OpenAIChatRequest;
   const stream = body.stream === true;
 
-  // Acquire a concurrency slot before headers are flushed — must happen here
+  // Acquire a concurrency slot, waiting up to SLOT_WAIT_TIMEOUT_MS for one to
+  // free up before rejecting with 429. Must happen before headers are flushed
   // so a 429 can be returned as a proper JSON response (not a garbled SSE stream).
-  if (!acquireSlot()) {
+  if (!await acquireSlot()) {
     res.status(429).set("Retry-After", "5").json({
       error: {
-        message: "Too many concurrent requests",
+        message: "Too many concurrent requests — slot wait timed out",
         type: "rate_limit_error",
         code: "concurrency_limit",
       },
@@ -731,5 +732,10 @@ export function handleStats(_req: Request, res: Response): void {
     },
     active_subprocesses: activeCount(),
     max_concurrent: maxConcurrent(),
+    queue_depth: queueDepth(),
+    waiting_requests: queueDepth(),
+    max_queue_depth: maxQueueDepth(),
+    slot_wait_timeout_ms: slotWaitTimeoutMs(),
+    rejected_429_total: rejectedCount(),
   });
 }

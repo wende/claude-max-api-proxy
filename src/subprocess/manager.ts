@@ -34,20 +34,53 @@ const DEFAULT_TIMEOUT = 900000; // 15 minutes
 // ---------------------------------------------------------------------------
 
 const _maxConcurrent = parseInt(process.env.MAX_CONCURRENT_SUBPROCESSES ?? "8", 10);
+const _slotWaitTimeoutMs = parseInt(process.env.SLOT_WAIT_TIMEOUT_MS ?? process.env.SLOT_QUEUE_TIMEOUT_MS ?? "30000", 10);
+const _maxQueueDepth = parseInt(process.env.SLOT_QUEUE_MAX_DEPTH ?? "20", 10);
 let _activeCount = 0;
+let _rejectedCount = 0;
+const _waitQueue: Array<() => void> = [];
 
-/** Synchronously acquire a subprocess slot. Returns true if acquired, false if at capacity. */
-export function acquireSlot(): boolean {
+/**
+ * Acquire a subprocess slot, waiting up to timeoutMs for one to free up.
+ * Returns true if a slot was acquired, false if the wait timed out.
+ */
+export function acquireSlot(timeoutMs = _slotWaitTimeoutMs): Promise<boolean> {
   if (_activeCount < _maxConcurrent) {
     _activeCount++;
-    return true;
+    return Promise.resolve(true);
   }
-  return false;
+  if (timeoutMs <= 0 || _waitQueue.length >= _maxQueueDepth) {
+    _rejectedCount++;
+    return Promise.resolve(false);
+  }
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    const onSlot = () => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        _activeCount++;
+        resolve(true);
+      }
+    };
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        const idx = _waitQueue.indexOf(onSlot);
+        if (idx >= 0) _waitQueue.splice(idx, 1);
+        _rejectedCount++;
+        resolve(false);
+      }
+    }, timeoutMs);
+    _waitQueue.push(onSlot);
+  });
 }
 
-/** Release a previously acquired slot. */
+/** Release a previously acquired slot and wake the next queued waiter. */
 export function releaseSlot(): void {
   if (_activeCount > 0) _activeCount--;
+  const next = _waitQueue.shift();
+  if (next) next();
 }
 
 /** Current number of active subprocess slots in use. */
@@ -55,9 +88,29 @@ export function activeCount(): number {
   return _activeCount;
 }
 
+/** Number of requests currently waiting for a slot. */
+export function queueDepth(): number {
+  return _waitQueue.length;
+}
+
 /** Configured maximum concurrent subprocesses. */
 export function maxConcurrent(): number {
   return _maxConcurrent;
+}
+
+/** Configured slot wait timeout in milliseconds. */
+export function slotWaitTimeoutMs(): number {
+  return _slotWaitTimeoutMs;
+}
+
+/** Configured maximum pending queue depth (SLOT_QUEUE_MAX_DEPTH). */
+export function maxQueueDepth(): number {
+  return _maxQueueDepth;
+}
+
+/** Cumulative count of requests rejected with 429 (slot wait timeout or queue full). */
+export function rejectedCount(): number {
+  return _rejectedCount;
 }
 
 /**

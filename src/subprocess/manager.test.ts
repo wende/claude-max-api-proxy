@@ -4,7 +4,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, afterEach, before, describe, it } from "node:test";
-import { ClaudeSubprocess } from "./manager.js";
+import { ClaudeSubprocess, acquireSlot, releaseSlot, activeCount, maxConcurrent, maxQueueDepth, queueDepth } from "./manager.js";
 
 const WINDOWS_ONLY = process.platform !== "win32";
 const WAIT_TIMEOUT_MS = 5_000;
@@ -337,3 +337,71 @@ function withTimeout<T>(promise: Promise<T>, message: string): Promise<T> {
     );
   });
 }
+
+// ---------------------------------------------------------------------------
+// Slot queue behaviour
+// ---------------------------------------------------------------------------
+
+describe("slot queue", () => {
+  afterEach(async () => {
+    // Drain any slots acquired during the test so later tests start clean.
+    while (activeCount() > 0) releaseSlot();
+  });
+
+  it("queues a request when at capacity and resumes when a slot is freed", async () => {
+    const cap = maxConcurrent();
+
+    // Saturate all slots synchronously.
+    for (let i = 0; i < cap; i++) {
+      const acquired = await acquireSlot();
+      assert.equal(acquired, true, `slot ${i} should be acquired`);
+    }
+    assert.equal(activeCount(), cap, "all slots should be occupied");
+
+    // Issue one more — must queue, not resolve immediately.
+    let slotReceived = false;
+    const deferred = acquireSlot().then((ok) => {
+      slotReceived = ok;
+    });
+
+    // Give the event loop a tick to process the queueing but not the resolution.
+    await new Promise((r) => setImmediate(r));
+    assert.equal(queueDepth(), 1, "one request should be waiting in queue");
+    assert.equal(slotReceived, false, "queued request must not yet have a slot");
+
+    // Free one slot — the waiter should be notified synchronously via the
+    // queue shift, so active count stays at cap (slot transferred, not dropped).
+    releaseSlot();
+    assert.equal(activeCount(), cap, "active count stays the same after slot transfer");
+
+    await withTimeout(deferred, "queued request did not acquire slot in time");
+    assert.equal(slotReceived, true, "queued request should have acquired the slot");
+    assert.equal(queueDepth(), 0, "queue should be empty after resolution");
+  });
+
+  it("rejects immediately (returns false) when queue is at max depth", async () => {
+    const cap = maxConcurrent();
+    const depthLimit = maxQueueDepth();
+
+    // Saturate all concurrency slots.
+    for (let i = 0; i < cap; i++) {
+      await acquireSlot();
+    }
+
+    // Fast-reject path: timeoutMs=0 never enters the queue.
+    const zeroTimeout = await acquireSlot(0);
+    assert.equal(zeroTimeout, false, "acquireSlot(timeoutMs=0) should return false immediately");
+    assert.equal(queueDepth(), 0, "zero-timeout call must not enter the queue");
+
+    // Depth-overflow path: fill the queue to its cap, then verify one more is rejected.
+    // Long-timeout so these waiters stay queued until afterEach drains them.
+    for (let i = 0; i < depthLimit; i++) {
+      acquireSlot(60_000);
+    }
+    assert.equal(queueDepth(), depthLimit, "queue should be at max depth");
+
+    const overflow = await acquireSlot(60_000);
+    assert.equal(overflow, false, "acquireSlot when queue is full should return false immediately");
+    assert.equal(queueDepth(), depthLimit, "overflow must not grow the queue past its cap");
+  });
+});
