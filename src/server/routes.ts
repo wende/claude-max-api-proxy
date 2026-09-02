@@ -733,7 +733,6 @@ export function handleStats(_req: Request, res: Response): void {
     active_subprocesses: activeCount(),
     max_concurrent: maxConcurrent(),
     queue_depth: queueDepth(),
-    waiting_requests: queueDepth(),
     max_queue_depth: maxQueueDepth(),
     slot_wait_timeout_ms: slotWaitTimeoutMs(),
     rejected_429_total: rejectedCount(),
