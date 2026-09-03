@@ -4,7 +4,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, afterEach, before, describe, it } from "node:test";
-import { ClaudeSubprocess, acquireSlot, releaseSlot, activeCount, maxConcurrent, maxQueueDepth, queueDepth } from "./manager.js";
+import { ClaudeSubprocess, acquireSlot, releaseSlot, activeCount, maxConcurrent, maxQueueDepth, queueDepth, rejectedCount } from "./manager.js";
 
 const WINDOWS_ONLY = process.platform !== "win32";
 const WAIT_TIMEOUT_MS = 5_000;
@@ -382,6 +382,7 @@ describe("slot queue", () => {
   it("rejects immediately (returns false) when queue is at max depth", async () => {
     const cap = maxConcurrent();
     const depthLimit = maxQueueDepth();
+    const baseRejected = rejectedCount();
 
     // Saturate all concurrency slots.
     for (let i = 0; i < cap; i++) {
@@ -392,6 +393,7 @@ describe("slot queue", () => {
     const zeroTimeout = await acquireSlot(0);
     assert.equal(zeroTimeout, false, "acquireSlot(timeoutMs=0) should return false immediately");
     assert.equal(queueDepth(), 0, "zero-timeout call must not enter the queue");
+    assert.equal(rejectedCount(), baseRejected + 1, "rejectedCount should increment on zero-timeout reject");
 
     // Depth-overflow path: fill the queue to its cap, then verify one more is rejected.
     // Long-timeout so these waiters stay queued until afterEach drains them.
@@ -403,5 +405,22 @@ describe("slot queue", () => {
     const overflow = await acquireSlot(60_000);
     assert.equal(overflow, false, "acquireSlot when queue is full should return false immediately");
     assert.equal(queueDepth(), depthLimit, "overflow must not grow the queue past its cap");
+    assert.equal(rejectedCount(), baseRejected + 2, "rejectedCount should increment on queue-overflow reject");
+  });
+
+  it("times out and returns false when the slot wait exceeds timeoutMs", async () => {
+    const cap = maxConcurrent();
+    const baseRejected = rejectedCount();
+
+    // Saturate all slots so the next acquire must queue.
+    for (let i = 0; i < cap; i++) {
+      await acquireSlot();
+    }
+
+    // Queue a waiter with a short timeout — no slot will free before it expires.
+    const timedOut = await acquireSlot(50);
+    assert.equal(timedOut, false, "timed-out waiter should return false");
+    assert.equal(queueDepth(), 0, "timed-out waiter should remove itself from the queue");
+    assert.equal(rejectedCount(), baseRejected + 1, "rejectedCount should increment on timeout reject");
   });
 });
