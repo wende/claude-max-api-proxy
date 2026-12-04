@@ -6,7 +6,8 @@
 
 import type { Request, Response } from "express";
 import { v4 as uuidv4 } from "uuid";
-import { ClaudeSubprocess } from "../subprocess/manager.js";
+import { existsSync, readdirSync } from "fs";
+import { ClaudeSubprocess, stageImages, cleanupImages } from "../subprocess/manager.js";
 import { openaiToCli, openaiToCliDelta } from "../adapter/openai-to-cli.js";
 import {
   cliResultToOpenai,
@@ -15,6 +16,29 @@ import {
 import { getSession, setSession, clearSession } from "../subprocess/session-store.js";
 import type { OpenAIChatRequest, OpenAIToolCall } from "../types/openai.js";
 import type { ClaudeCliAssistant, ClaudeCliResult, ClaudeCliStreamEvent } from "../types/claude-cli.js";
+
+/**
+ * Check whether Claude CLI credentials exist when CLAUDE_CONFIG_DIR is
+ * explicitly configured (e.g. a fresh Docker container with an empty /data
+ * volume). Skipped when ANTHROPIC_API_KEY or CLAUDE_BIN is set, or when
+ * CLAUDE_CONFIG_DIR is unset (macOS/Windows may store OAuth tokens in the OS
+ * keychain rather than JSON files).
+ */
+function hasClaudeCredentials(): boolean {
+  if (process.env.ANTHROPIC_API_KEY || process.env.CLAUDE_BIN) {
+    return true;
+  }
+  const dir = process.env.CLAUDE_CONFIG_DIR;
+  if (!dir) {
+    return true;
+  }
+  try {
+    if (!existsSync(dir)) return false;
+    return readdirSync(dir).some((f) => f.endsWith(".json"));
+  } catch {
+    return false;
+  }
+}
 
 /**
  * User-facing guidance when the Claude CLI's OAuth session has expired.
@@ -30,6 +54,34 @@ const AUTH_EXPIRED_MESSAGE = [
   "3. Submit the returned code via `POST /admin/relogin/complete`.",
   "4. Chat requests will work again immediately once credentials are saved.",
 ].join("\n");
+
+/**
+ * Parse a <tool_call>{...}</tool_call> envelope from Claude's text output.
+ * Claude Code has no client-executed tool protocol in --print mode, so tool
+ * requests arrive as text; we convert them into OpenAI tool_calls.
+ */
+export function parseToolCall(text: string): { name: string; arguments: string } | null {
+  const m = text.match(/<tool_call>\s*(\{[\s\S]*?\})\s*<\/tool_call>/);
+  if (!m) return null;
+  try {
+    const parsed = JSON.parse(m[1]);
+    if (typeof parsed.name !== "string") return null;
+    return {
+      name: parsed.name,
+      arguments:
+        typeof parsed.arguments === "string"
+          ? parsed.arguments
+          : JSON.stringify(parsed.arguments ?? {}),
+    };
+  } catch {
+    return null;
+  }
+}
+
+let toolCallSeq = 0;
+function nextToolCallId(): string {
+  return `call_${Date.now().toString(36)}${(toolCallSeq++).toString(36)}`;
+}
 
 /** Build an OpenAI-style assistant message body (non-streaming) */
 function authExpiredResponse(requestId: string, model: string) {
@@ -111,15 +163,67 @@ export async function handleChatCompletions(
       return;
     }
 
+    const requestedModel = body.model || "claude-sonnet-4";
+
+    // Fresh container without any login: answer upfront instead of
+    // letting the request run into the CLI's onboarding failure
+    if (!hasClaudeCredentials()) {
+      console.error("[Auth] No Claude credentials found - prompting admin to run the relogin flow");
+      const guidance = authExpiredResponse(requestId, requestedModel);
+      if (stream) {
+        res.setHeader("Content-Type", "text/event-stream");
+        res.setHeader("Cache-Control", "no-cache");
+        res.setHeader("Connection", "keep-alive");
+        res.flushHeaders();
+        const chunk = {
+          id: guidance.id,
+          object: "chat.completion.chunk",
+          created: guidance.created,
+          model: guidance.model,
+          choices: [
+            { index: 0, delta: { role: "assistant", content: guidance.choices[0].message.content }, finish_reason: null },
+          ],
+        };
+        res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+        res.write(`data: ${JSON.stringify(createDoneChunk(requestId, guidance.model))}\n\n`);
+        res.write("data: [DONE]\n\n");
+        res.end();
+      } else {
+        res.json(guidance);
+      }
+      return;
+    }
+
     // Convert to CLI input format, resuming a persisted session when we have one
     const { cliInput, sessionKey, resume } = resolveCliInput(body);
     const subprocess = new ClaudeSubprocess();
     const sessionCtx: SessionContext = { sessionKey, resume, messageCount: body.messages.length };
 
-    if (stream) {
-      await handleStreamingResponse(req, res, subprocess, cliInput, requestId, sessionCtx);
-    } else {
-      await handleNonStreamingResponse(res, subprocess, cliInput, requestId, sessionCtx, body.model || "claude-sonnet-4");
+    // Stage attached images (OpenAI image_url blocks) as temp files and point
+    // the prompt at them - Claude Code reads them via its Read tool.
+    // Skip when client tools are active because --tools "" disables Read.
+    let stagedImages: string[] = [];
+    if (!cliInput.hasClientTools && cliInput.images && cliInput.images.length > 0) {
+      stagedImages = await stageImages(cliInput.images);
+      delete cliInput.images; // don't hold base64 in memory longer than needed
+      if (stagedImages.length > 0) {
+        const listing = stagedImages.map((p, i) => `${i + 1}. ${p}`).join("\n");
+        cliInput.prompt =
+          `[Attached images - use your Read tool on each file to view them]\n${listing}\n\n` +
+          cliInput.prompt;
+      }
+    }
+
+    try {
+      if (stream) {
+        await handleStreamingResponse(req, res, subprocess, cliInput, requestId, sessionCtx);
+      } else {
+        await handleNonStreamingResponse(res, subprocess, cliInput, requestId, sessionCtx, requestedModel);
+      }
+    } finally {
+      if (stagedImages.length > 0) {
+        await cleanupImages(stagedImages);
+      }
     }
   } catch (error) {
     const message = error instanceof Error ? error.message : "Unknown error";
@@ -180,6 +284,10 @@ async function handleStreamingResponse(
     let hasEmittedText = false;
     let toolCallIndex = 0;
     let inToolBlock = false;
+    let accumulatedText = "";
+    // When the client provides tools, Claude asks for them via a <tool_call>
+    // text envelope - buffer text so we can convert it into real tool_calls
+    const expectsClientTools = !!cliInput.hasClientTools;
 
     // Handle actual client disconnect (response stream closed)
     res.on("close", () => {
@@ -211,14 +319,43 @@ async function handleStreamingResponse(
       }
     });
 
+    // Extended thinking: forward as OpenAI-style reasoning chunks
+    // (OpenWebUI renders delta.reasoning as a collapsible "thinking" section).
+    // Note: subscription-billed thinking is often redacted/encrypted server-side
+    // (empty deltas with only estimated_tokens) - those are skipped here.
+    subprocess.on("thinking_delta", (event: ClaudeCliStreamEvent) => {
+      const delta = event.event.delta;
+      const text = (delta?.type === "thinking_delta" && delta.thinking) || "";
+      if (text && !res.writableEnded) {
+        const chunk = {
+          id: `chatcmpl-${requestId}`,
+          object: "chat.completion.chunk",
+          created: Math.floor(Date.now() / 1000),
+          model: lastModel,
+          choices: [{
+            index: 0,
+            delta: { reasoning: text },
+            finish_reason: null,
+          }],
+        };
+        res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+      }
+    });
+
     // Handle streaming content deltas
     subprocess.on("content_delta", (event: ClaudeCliStreamEvent) => {
       const delta = event.event.delta;
       let text = (delta?.type === "text_delta" && delta.text) || "";
+      if (expectsClientTools) {
+        // Buffer instead of streaming: the text may be a <tool_call> envelope
+        // that must be converted into tool_calls, never shown to the user
+        accumulatedText += text;
+        return;
+      }
       // CLI surfaces auth failures as plain text on stdout in some failure
-      // modes - replace with actionable guidance
+      // modes - swallow them here; the error/close handlers emit the guidance
+      // message exactly once.
       if (text && subprocess.hasAuthError()) {
-        // error/close handlers emit the guidance exactly once
         return;
       }
       if (text && !res.writableEnded) {
@@ -323,6 +460,55 @@ async function handleStreamingResponse(
       if (sessionCtx.sessionKey && cliInput.sessionId) {
         setSession(sessionCtx.sessionKey, cliInput.sessionId, sessionCtx.messageCount);
       }
+      // Client-tool request? The streamed text is a <tool_call> envelope -
+      // replace it with proper OpenAI tool_calls chunks
+      if (expectsClientTools) {
+        const tc = parseToolCall(accumulatedText || result.result || "");
+        if (tc && !res.writableEnded) {
+          const callId = nextToolCallId();
+          const chunk = {
+            id: `chatcmpl-${requestId}`,
+            object: "chat.completion.chunk",
+            created: Math.floor(Date.now() / 1000),
+            model: lastModel,
+            choices: [{
+              index: 0,
+              delta: {
+                role: "assistant",
+                tool_calls: [{
+                  index: 0,
+                  id: callId,
+                  type: "function",
+                  function: { name: tc.name, arguments: tc.arguments },
+                }],
+              },
+              finish_reason: "tool_calls",
+            }],
+          };
+          res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+          res.write("data: [DONE]\n\n");
+          res.end();
+          resolve();
+          return;
+        }
+      }
+      // No tool call detected - flush the buffered text as regular content
+      if (expectsClientTools && accumulatedText && !res.writableEnded) {
+        const textChunk = {
+          id: `chatcmpl-${requestId}`,
+          object: "chat.completion.chunk",
+          created: Math.floor(Date.now() / 1000),
+          model: lastModel,
+          choices: [{
+            index: 0,
+            delta: { role: "assistant", content: accumulatedText },
+            finish_reason: null,
+          }],
+        };
+        res.write(`data: ${JSON.stringify(textChunk)}\n\n`);
+        hasEmittedText = true;
+        isFirst = false;
+      }
       if (!res.writableEnded) {
         // Send final done chunk with finish_reason and usage data
         const doneChunk = createDoneChunk(requestId, lastModel);
@@ -332,6 +518,13 @@ async function handleStreamingResponse(
             completion_tokens: result.usage.output_tokens || 0,
             total_tokens:
               (result.usage.input_tokens || 0) + (result.usage.output_tokens || 0),
+            // Prompt caching is automatic in Claude Code - surface the metrics
+            ...(result.usage.cache_read_input_tokens
+              ? { cache_read_input_tokens: result.usage.cache_read_input_tokens }
+              : {}),
+            ...(result.usage.cache_creation_input_tokens
+              ? { cache_creation_input_tokens: result.usage.cache_creation_input_tokens }
+              : {}),
           };
         }
         res.write(`data: ${JSON.stringify(doneChunk)}\n\n`);
@@ -415,6 +608,8 @@ async function handleStreamingResponse(
       model: cliInput.model,
       sessionId: cliInput.sessionId,
       resume: sessionCtx.resume,
+      effort: cliInput.effort,
+      disableBuiltinTools: cliInput.hasClientTools,
     }).catch((err) => {
       console.error("[Streaming] Subprocess start error:", err);
       reject(err);
@@ -483,7 +678,32 @@ async function handleNonStreamingResponse(
         if (sessionCtx.sessionKey && cliInput.sessionId) {
           setSession(sessionCtx.sessionKey, cliInput.sessionId, sessionCtx.messageCount);
         }
-        res.json(cliResultToOpenai(finalResult, requestId));
+        // Client-tool request? Convert <tool_call> text into OpenAI tool_calls
+        const baseResponse = cliResultToOpenai(finalResult, requestId);
+        if (cliInput.hasClientTools) {
+          const tc = parseToolCall(finalResult.result || "");
+          if (tc) {
+            res.json({
+              ...baseResponse,
+              choices: [{
+                index: 0,
+                message: {
+                  role: "assistant",
+                  content: null,
+                  tool_calls: [{
+                    id: nextToolCallId(),
+                    type: "function",
+                    function: { name: tc.name, arguments: tc.arguments },
+                  }],
+                },
+                finish_reason: "tool_calls",
+              }],
+            });
+            resolve();
+            return;
+          }
+        }
+        res.json(baseResponse);
       } else {
         if (sessionCtx.resume && sessionCtx.sessionKey) {
           clearSession(sessionCtx.sessionKey);
@@ -512,6 +732,8 @@ async function handleNonStreamingResponse(
         model: cliInput.model,
         sessionId: cliInput.sessionId,
         resume: sessionCtx.resume,
+        effort: cliInput.effort,
+        disableBuiltinTools: cliInput.hasClientTools,
       })
       .catch((error) => {
         res.status(500).json({
