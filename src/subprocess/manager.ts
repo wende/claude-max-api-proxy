@@ -253,6 +253,43 @@ export async function cleanupImages(paths: string[]): Promise<void> {
   }
 }
 
+// --- CLI environment: external MCP servers and auto-memory ------------------
+
+const truthy = (v: string | undefined, fallback: string) =>
+  ["on", "1", "true", "yes"].includes((v ?? fallback).trim().toLowerCase());
+
+/**
+ * ALLOW_EXTERNAL_MCP (default off): whether the CLI may load MCP servers from
+ * user/project config and the claude.ai connectors of the logged-in account
+ * (e.g. Microsoft 365, Google Drive). Off is enforced twice:
+ * --strict-mcp-config (no config-file servers) and
+ * ENABLE_CLAUDEAI_MCP_SERVERS=false (no claude.ai connectors). Each alone
+ * removed the connectors in testing; both guard against one of them changing
+ * behavior in a future CLI release.
+ */
+export function isExternalMcpAllowed(): boolean {
+  return truthy(process.env.ALLOW_EXTERNAL_MCP, "off");
+}
+
+/**
+ * CLAUDE_MEMORY (default off): Claude Code's auto-memory. The proxy runs all
+ * callers under one account and one working directory, so memories written
+ * in one conversation would surface in every other one.
+ */
+export function isClaudeMemoryEnabled(): boolean {
+  return truthy(process.env.CLAUDE_MEMORY, "off");
+}
+
+/** Environment for the CLI subprocess (never mutates process.env) */
+export function buildCliEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = Object.fromEntries(
+    Object.entries(process.env).filter(([k]) => k !== "CLAUDECODE")
+  );
+  if (!isExternalMcpAllowed()) env.ENABLE_CLAUDEAI_MCP_SERVERS = "false";
+  if (!isClaudeMemoryEnabled()) env.CLAUDE_CODE_DISABLE_AUTO_MEMORY = "1";
+  return env;
+}
+
 /**
  * System prompt appended to Claude CLI to map OpenClaw tool names to Claude Code equivalents.
  * OpenClaw's system prompt references tools like `exec`, `read`, `web_search` etc. that
@@ -444,9 +481,7 @@ export class ClaudeSubprocess extends EventEmitter {
         const { bin, shell } = resolveClaudeBin();
         this.process = spawn(bin, args, {
           cwd: options.cwd || process.cwd(),
-          env: Object.fromEntries(
-            Object.entries(process.env).filter(([k]) => k !== "CLAUDECODE")
-          ),
+          env: buildCliEnv(),
           stdio: ["pipe", "pipe", "pipe"],
           shell,
         });
@@ -574,6 +609,12 @@ export class ClaudeSubprocess extends EventEmitter {
       // No stable session key (e.g. request.user missing) — don't leave
       // orphaned session files behind
       args.push("--no-session-persistence");
+    }
+
+    // No MCP servers from user/project config unless explicitly allowed (the
+    // claude.ai connectors are switched off via the environment, see buildCliEnv)
+    if (!isExternalMcpAllowed()) {
+      args.push("--strict-mcp-config");
     }
 
     return args;

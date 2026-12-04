@@ -223,6 +223,9 @@ src/
 - No API keys stored or transmitted by this proxy
 - All authentication handled by Claude CLI's secure keychain storage
 - Prompts passed as CLI arguments, not through shell interpretation
+- External MCP servers and the claude.ai connectors of the logged-in account are not loaded (`ALLOW_EXTERNAL_MCP=on` to opt in)
+- Claude Code auto-memory is off, so nothing is shared between callers (`CLAUDE_MEMORY=on` to opt in)
+- Request bodies (chat content) are only logged with the explicit `DEBUG_BODY` opt-in
 
 ## Troubleshooting
 
