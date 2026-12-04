@@ -142,7 +142,19 @@ All model IDs also accept a `claude-code-cli/` prefix (e.g., `claude-code-cli/cl
 
 ### OpenClaw
 
-OpenClaw works with this proxy out of the box. The proxy automatically maps OpenClaw tool names to Claude Code equivalents and strips conflicting tooling sections from system prompts.
+OpenClaw works with this proxy out of the box. The proxy automatically maps OpenClaw tool names to Claude Code equivalents and strips conflicting tooling sections from system prompts. Other clients can drop the mapping with `OPENCLAW_TOOL_MAPPING=off`.
+
+### System prompts
+
+`SYSTEM_PROMPT_MODE` controls how `system` messages reach the CLI:
+
+| Mode | Effect |
+|------|--------|
+| `append` (default) | Appended to Claude Code's system prompt via `--append-system-prompt-file`. Claude Code's tool guidance stays. |
+| `replace` | Replaces Claude Code's system prompt via `--system-prompt-file`. Full control over persona and rules. |
+| `wrap` | Inlined into the prompt as `<system>` blocks. |
+
+The system prompt is written to a private temp file (0600) that is removed when the CLI exits, so size is not limited by argv and it never shows up in process listings.
 
 ### Continue.dev
 
