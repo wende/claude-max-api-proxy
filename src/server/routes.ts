@@ -7,13 +7,25 @@
 import type { Request, Response } from "express";
 import { v4 as uuidv4 } from "uuid";
 import { existsSync, readdirSync } from "fs";
-import { ClaudeSubprocess, stageImages, cleanupImages } from "../subprocess/manager.js";
+import {
+  ClaudeSubprocess,
+  stageImages,
+  cleanupImages,
+  acquireSlot,
+  releaseSlot,
+  activeCount,
+  queueDepth,
+  maxConcurrent,
+  slotWaitTimeoutMs,
+  maxQueueDepth,
+  rejectedCount,
+} from "../subprocess/manager.js";
 import { openaiToCli, openaiToCliDelta } from "../adapter/openai-to-cli.js";
 import {
   cliResultToOpenai,
   createDoneChunk,
 } from "../adapter/cli-to-openai.js";
-import { getSession, setSession, clearSession } from "../subprocess/session-store.js";
+import { getSession, setSession, clearSession, rotateIfExhausted, markSuccess } from "../subprocess/session-store.js";
 import type { OpenAIChatRequest, OpenAIToolCall } from "../types/openai.js";
 import type { ClaudeCliAssistant, ClaudeCliResult, ClaudeCliStreamEvent } from "../types/claude-cli.js";
 
@@ -150,19 +162,34 @@ export async function handleChatCompletions(
   const body = req.body as OpenAIChatRequest;
   const stream = body.stream === true;
 
-  try {
-    // Validate request
-    if (!body.messages || !Array.isArray(body.messages) || body.messages.length === 0) {
-      res.status(400).json({
-        error: {
-          message: "messages is required and must be a non-empty array",
-          type: "invalid_request_error",
-          code: "invalid_messages",
-        },
-      });
-      return;
-    }
+  // Validate request before acquiring a concurrency slot so malformed requests
+  // fail fast with 400 instead of occupying or waiting in the slot queue.
+  if (!body.messages || !Array.isArray(body.messages) || body.messages.length === 0) {
+    res.status(400).json({
+      error: {
+        message: "messages is required and must be a non-empty array",
+        type: "invalid_request_error",
+        code: "invalid_messages",
+      },
+    });
+    return;
+  }
 
+  // Acquire a concurrency slot, waiting up to SLOT_WAIT_TIMEOUT_MS for one to
+  // free up before rejecting with 429. Must happen before headers are flushed
+  // so a 429 can be returned as a proper JSON response (not a garbled SSE stream).
+  if (!await acquireSlot()) {
+    res.status(429).set("Retry-After", "5").json({
+      error: {
+        message: "Too many concurrent requests — slot wait timed out",
+        type: "rate_limit_error",
+        code: "concurrency_limit",
+      },
+    });
+    return;
+  }
+
+  try {
     const requestedModel = body.model || "claude-sonnet-4";
 
     // Fresh container without any login: answer upfront instead of
@@ -238,6 +265,8 @@ export async function handleChatCompletions(
         },
       });
     }
+  } finally {
+    releaseSlot();
   }
 }
 
@@ -465,6 +494,7 @@ async function handleStreamingResponse(
       if (expectsClientTools) {
         const tc = parseToolCall(accumulatedText || result.result || "");
         if (tc && !res.writableEnded) {
+          if (sessionCtx.sessionKey) markSuccess(sessionCtx.sessionKey);
           const callId = nextToolCallId();
           const chunk = {
             id: `chatcmpl-${requestId}`,
@@ -510,19 +540,59 @@ async function handleStreamingResponse(
         isFirst = false;
       }
       if (!res.writableEnded) {
+        if (!hasEmittedText) {
+          const rotated = sessionCtx.sessionKey ? rotateIfExhausted(sessionCtx.sessionKey) : false;
+          if (rotated) {
+            console.warn(`[Streaming] Context exhaustion on ${sessionCtx.sessionKey} — session rotated`);
+            const resetChunk = {
+              id: `chatcmpl-${requestId}`,
+              object: "chat.completion.chunk",
+              created: Math.floor(Date.now() / 1000),
+              model: lastModel,
+              choices: [{
+                index: 0,
+                delta: { role: "assistant", content: "⟳ Context window reset. Starting fresh." },
+                finish_reason: null,
+              }],
+            };
+            res.write(`data: ${JSON.stringify(resetChunk)}\n\n`);
+          } else {
+            // Tool-only responses produce no text deltas; emit placeholder so bridge
+            // never receives empty content (causes retry loop in Hermes threads)
+            console.warn(`[Streaming] Tool-only response for ${requestId} — injecting placeholder`);
+            const placeholderChunk = {
+              id: `chatcmpl-${requestId}`,
+              object: "chat.completion.chunk",
+              created: Math.floor(Date.now() / 1000),
+              model: lastModel,
+              choices: [{
+                index: 0,
+                delta: { role: "assistant", content: "[Processing tool calls]" },
+                finish_reason: null,
+              }],
+            };
+            res.write(`data: ${JSON.stringify(placeholderChunk)}\n\n`);
+          }
+        } else {
+          if (sessionCtx.sessionKey) markSuccess(sessionCtx.sessionKey);
+        }
         // Send final done chunk with finish_reason and usage data
         const doneChunk = createDoneChunk(requestId, lastModel);
-        if (result.usage) {
+        if (result.usage || result.modelUsage) {
+          const muValues = Object.values(result.modelUsage || {});
+          const promptTokens = result.usage?.input_tokens
+            || muValues.reduce((s, m) => s + (m.inputTokens || 0), 0);
+          const completionTokens = result.usage?.output_tokens
+            || muValues.reduce((s, m) => s + (m.outputTokens || 0), 0);
           doneChunk.usage = {
-            prompt_tokens: result.usage.input_tokens || 0,
-            completion_tokens: result.usage.output_tokens || 0,
-            total_tokens:
-              (result.usage.input_tokens || 0) + (result.usage.output_tokens || 0),
+            prompt_tokens: promptTokens,
+            completion_tokens: completionTokens,
+            total_tokens: promptTokens + completionTokens,
             // Prompt caching is automatic in Claude Code - surface the metrics
-            ...(result.usage.cache_read_input_tokens
+            ...(result.usage?.cache_read_input_tokens
               ? { cache_read_input_tokens: result.usage.cache_read_input_tokens }
               : {}),
-            ...(result.usage.cache_creation_input_tokens
+            ...(result.usage?.cache_creation_input_tokens
               ? { cache_creation_input_tokens: result.usage.cache_creation_input_tokens }
               : {}),
           };
@@ -560,11 +630,27 @@ async function handleStreamingResponse(
         return;
       }
       if (!res.writableEnded) {
-        res.write(
-          `data: ${JSON.stringify({
-            error: { message: error.message, type: "server_error", code: null },
-          })}\n\n`
-        );
+        // Guard: ensure at least one content chunk is emitted so Hermes never
+        // receives empty content (which triggers a retry loop in agent threads).
+        // Error path was previously uncovered by the tool-only placeholder fix.
+        if (!hasEmittedText) {
+          console.warn(`[Streaming] Error on empty turn ${requestId} — injecting error placeholder`);
+          const placeholderChunk = {
+            id: `chatcmpl-${requestId}`,
+            object: "chat.completion.chunk",
+            created: Math.floor(Date.now() / 1000),
+            model: lastModel,
+            choices: [{
+              index: 0,
+              delta: { role: "assistant", content: `[Error: ${error.message}]` },
+              finish_reason: null,
+            }],
+          };
+          res.write(`data: ${JSON.stringify(placeholderChunk)}\n\n`);
+        }
+        const errorDoneChunk = createDoneChunk(requestId, lastModel);
+        res.write(`data: ${JSON.stringify(errorDoneChunk)}\n\n`);
+        res.write("data: [DONE]\n\n");
         res.end();
       }
       resolve();
@@ -572,31 +658,81 @@ async function handleStreamingResponse(
 
     subprocess.on("close", (code: number | null) => {
       // Subprocess exited - ensure response is closed
-      if (code !== 0 && !isComplete) {
-        if (sessionCtx.resume && sessionCtx.sessionKey) {
-          clearSession(sessionCtx.sessionKey);
+      if (code !== 0 && !isComplete && sessionCtx.resume && sessionCtx.sessionKey) {
+        clearSession(sessionCtx.sessionKey);
+      }
+      if (!res.writableEnded) {
+        if (subprocess.hasAuthError()) {
+          console.error("[Auth] Claude CLI authentication expired - user notified in chat");
+          const chunk = {
+            id: `chatcmpl-${requestId}`,
+            object: "chat.completion.chunk",
+            created: Math.floor(Date.now() / 1000),
+            model: lastModel,
+            choices: [{ index: 0, delta: { role: "assistant", content: AUTH_EXPIRED_MESSAGE }, finish_reason: null }],
+          };
+          res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+          res.write(`data: ${JSON.stringify(createDoneChunk(requestId, lastModel))}\n\n`);
+          res.write("data: [DONE]\n\n");
+          res.end();
+          resolve();
+          return;
         }
-        if (!res.writableEnded) {
-          if (subprocess.hasAuthError()) {
-            console.error("[Auth] Claude CLI authentication expired - user notified in chat");
-            const chunk = {
+        if (code !== 0 && !isComplete) {
+          // Abnormal exit without result — guard against empty content before
+          // emitting the error payload (close path was uncovered by Option A fix).
+          if (!hasEmittedText) {
+            console.warn(`[Streaming] Abnormal close (code=${code}) on empty turn ${requestId} — injecting error placeholder`);
+            const placeholderChunk = {
               id: `chatcmpl-${requestId}`,
               object: "chat.completion.chunk",
               created: Math.floor(Date.now() / 1000),
               model: lastModel,
-              choices: [{ index: 0, delta: { role: "assistant", content: AUTH_EXPIRED_MESSAGE }, finish_reason: null }],
+              choices: [{
+                index: 0,
+                delta: { role: "assistant", content: `[Error: process exited with code ${code}]` },
+                finish_reason: null,
+              }],
             };
-            res.write(`data: ${JSON.stringify(chunk)}\n\n`);
-            res.write(`data: ${JSON.stringify(createDoneChunk(requestId, lastModel))}\n\n`);
+            res.write(`data: ${JSON.stringify(placeholderChunk)}\n\n`);
+          }
+        } else if (!isComplete && !hasEmittedText) {
+          // Process exited cleanly but result event never fired — the primary
+          // context-saturation signal. Apply the circuit breaker so repeated
+          // silent exits rotate the session after N empties.
+          const rotated = sessionCtx.sessionKey ? rotateIfExhausted(sessionCtx.sessionKey) : false;
+          if (rotated) {
+            console.warn(`[Streaming] Context exhaustion (silent exit) on ${sessionCtx.sessionKey} — session rotated`);
+            const resetChunk = {
+              id: `chatcmpl-${requestId}`,
+              object: "chat.completion.chunk",
+              created: Math.floor(Date.now() / 1000),
+              model: lastModel,
+              choices: [{
+                index: 0,
+                delta: { role: "assistant", content: "⟳ Context window reset. Starting fresh." },
+                finish_reason: null,
+              }],
+            };
+            res.write(`data: ${JSON.stringify(resetChunk)}\n\n`);
           } else {
-            // Abnormal exit without result - send error
-            res.write(`data: ${JSON.stringify({
-              error: { message: `Process exited with code ${code}`, type: "server_error", code: null },
-            })}\n\n`);
+            console.warn(`[Streaming] Silent exit on empty turn ${requestId} — injecting placeholder`);
+            const placeholderChunk = {
+              id: `chatcmpl-${requestId}`,
+              object: "chat.completion.chunk",
+              created: Math.floor(Date.now() / 1000),
+              model: lastModel,
+              choices: [{
+                index: 0,
+                delta: { role: "assistant", content: "[Processing complete]" },
+                finish_reason: null,
+              }],
+            };
+            res.write(`data: ${JSON.stringify(placeholderChunk)}\n\n`);
           }
         }
-      }
-      if (!res.writableEnded) {
+        const closeDoneChunk = createDoneChunk(requestId, lastModel);
+        res.write(`data: ${JSON.stringify(closeDoneChunk)}\n\n`);
         res.write("data: [DONE]\n\n");
         res.end();
       }
@@ -610,9 +746,32 @@ async function handleStreamingResponse(
       resume: sessionCtx.resume,
       effort: cliInput.effort,
       disableBuiltinTools: cliInput.hasClientTools,
-    }).catch((err) => {
-      console.error("[Streaming] Subprocess start error:", err);
-      reject(err);
+    }).catch((err: Error) => {
+      // Spawn failure (e.g. ENOENT) — res.flushHeaders() was already called so
+      // res.headersSent is true and the outer catch can't send a JSON error.
+      // Handle it here to avoid leaking the SSE connection.
+      console.error("[Streaming] Subprocess start error:", err.message);
+      if (!res.writableEnded) {
+        if (!hasEmittedText) {
+          const placeholderChunk = {
+            id: `chatcmpl-${requestId}`,
+            object: "chat.completion.chunk",
+            created: Math.floor(Date.now() / 1000),
+            model: lastModel,
+            choices: [{
+              index: 0,
+              delta: { role: "assistant", content: `[Error: ${err.message}]` },
+              finish_reason: null,
+            }],
+          };
+          res.write(`data: ${JSON.stringify(placeholderChunk)}\n\n`);
+        }
+        const spawnErrDoneChunk = createDoneChunk(requestId, lastModel);
+        res.write(`data: ${JSON.stringify(spawnErrDoneChunk)}\n\n`);
+        res.write("data: [DONE]\n\n");
+        res.end();
+      }
+      resolve();
     });
   });
 }
@@ -787,5 +946,32 @@ export function handleHealth(_req: Request, res: Response): void {
     status: "ok",
     provider: "claude-code-cli",
     timestamp: new Date().toISOString(),
+  });
+}
+
+/**
+ * Handle GET /stats
+ *
+ * Process memory and uptime stats for external monitoring.
+ * All memory values in MB.
+ */
+export function handleStats(_req: Request, res: Response): void {
+  const mem = process.memoryUsage();
+  const toMB = (bytes: number) => Math.round(bytes / 1024 / 1024 * 10) / 10;
+  res.json({
+    timestamp: new Date().toISOString(),
+    uptime_seconds: Math.floor(process.uptime()),
+    memory_mb: {
+      rss: toMB(mem.rss),
+      heap_used: toMB(mem.heapUsed),
+      heap_total: toMB(mem.heapTotal),
+      external: toMB(mem.external),
+    },
+    active_subprocesses: activeCount(),
+    max_concurrent: maxConcurrent(),
+    queue_depth: queueDepth(),
+    max_queue_depth: maxQueueDepth(),
+    slot_wait_timeout_ms: slotWaitTimeoutMs(),
+    rejected_429_total: rejectedCount(),
   });
 }

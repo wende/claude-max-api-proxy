@@ -6,6 +6,8 @@ dist/
 
 # Logs
 *.log
+*.err
+*.out
 logs/
 
 # OS files

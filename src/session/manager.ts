@@ -15,6 +15,7 @@ export interface SessionMapping {
   createdAt: number;
   lastUsedAt: number;
   model: string;
+  emptyStreak: number; // consecutive empty responses from this session
 }
 
 const SESSION_FILE = path.join(
@@ -28,6 +29,9 @@ const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 class SessionManager {
   private sessions: Map<string, SessionMapping> = new Map();
   private loaded: boolean = false;
+  // Standalone streak counters for IDs not tracked in this.sessions
+  // (e.g. conversations routed through subprocess/session-store instead).
+  private streaks: Map<string, number> = new Map();
 
   /**
    * Load sessions from disk
@@ -77,6 +81,7 @@ class SessionManager {
       createdAt: Date.now(),
       lastUsedAt: Date.now(),
       model,
+      emptyStreak: 0,
     };
 
     this.sessions.set(clawdbotId, mapping);
@@ -110,6 +115,43 @@ class SessionManager {
       );
     }
     return deleted;
+  }
+
+  /**
+   * Increment empty-response streak for a session. Deletes the session and
+   * returns true when the streak reaches the threshold (context exhausted).
+   */
+  rotateIfExhausted(clawdbotId: string, threshold = Number(process.env.EMPTY_CONTENT_THRESHOLD ?? 2)): boolean {
+    const s = this.sessions.get(clawdbotId);
+    if (s) {
+      s.emptyStreak = (s.emptyStreak ?? 0) + 1;
+      if (s.emptyStreak >= threshold) {
+        this.sessions.delete(clawdbotId);
+        this.save().catch((err) => console.error("[SessionManager] Save error:", err));
+        console.warn(`[SessionManager] context exhaustion on ${clawdbotId} — session rotated`);
+        return true;
+      }
+      return false;
+    }
+    // Conversation not tracked in this manager (e.g. routes via session-store).
+    // Use the standalone streak map so the circuit breaker still fires.
+    const streak = (this.streaks.get(clawdbotId) ?? 0) + 1;
+    this.streaks.set(clawdbotId, streak);
+    if (streak >= threshold) {
+      this.streaks.delete(clawdbotId);
+      console.warn(`[SessionManager] context exhaustion on ${clawdbotId} — session rotated`);
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * Reset empty-response streak after a successful response.
+   */
+  markSuccess(clawdbotId: string): void {
+    const s = this.sessions.get(clawdbotId);
+    if (s) s.emptyStreak = 0;
+    this.streaks.delete(clawdbotId);
   }
 
   /**
@@ -162,4 +204,4 @@ sessionManager.load().catch((err) =>
 // Periodic cleanup every hour
 setInterval(() => {
   sessionManager.cleanup();
-}, 60 * 60 * 1000);
+}, 60 * 60 * 1000).unref();

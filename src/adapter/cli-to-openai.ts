@@ -24,6 +24,7 @@ export function cliToOpenaiChunk(
   isFirst: boolean = false
 ): OpenAIChatChunk {
   const text = extractTextContent(message);
+  const hasToolUse = message.message.content.some((c) => c.type === "tool_use");
 
   return {
     id: `chatcmpl-${requestId}`,
@@ -35,7 +36,7 @@ export function cliToOpenaiChunk(
         index: 0,
         delta: {
           role: isFirst ? "assistant" : undefined,
-          content: text,
+          content: text || (hasToolUse ? "[Processing tool calls]" : ""),
         },
         finish_reason: message.message.stop_reason ? "stop" : null,
       },
@@ -77,12 +78,20 @@ export function cliResultToOpenai(
 
   const message: OpenAIChatResponse["choices"][0]["message"] = {
     role: "assistant",
-    content: result.result,
+    content: result.result || "[Processing tool calls]",
   };
 
   if (toolCalls && toolCalls.length > 0) {
     message.tool_calls = toolCalls;
   }
+
+  // When Claude runs internal tool calls, usage.input_tokens may be 0 on the
+  // final result turn. modelUsage aggregates across all turns and is reliable.
+  const modelUsageValues = Object.values(result.modelUsage || {});
+  const promptTokens = result.usage?.input_tokens
+    || modelUsageValues.reduce((s, m) => s + (m.inputTokens || 0), 0);
+  const completionTokens = result.usage?.output_tokens
+    || modelUsageValues.reduce((s, m) => s + (m.outputTokens || 0), 0);
 
   return {
     id: `chatcmpl-${requestId}`,
@@ -97,10 +106,9 @@ export function cliResultToOpenai(
       },
     ],
     usage: {
-      prompt_tokens: result.usage?.input_tokens || 0,
-      completion_tokens: result.usage?.output_tokens || 0,
-      total_tokens:
-        (result.usage?.input_tokens || 0) + (result.usage?.output_tokens || 0),
+      prompt_tokens: promptTokens,
+      completion_tokens: completionTokens,
+      total_tokens: promptTokens + completionTokens,
       // Prompt caching is automatic in Claude Code - surface the metrics
       ...(result.usage?.cache_read_input_tokens
         ? { cache_read_input_tokens: result.usage.cache_read_input_tokens }

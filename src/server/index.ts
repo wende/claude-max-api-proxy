@@ -6,7 +6,7 @@
 
 import express, { Express, Request, Response, NextFunction } from "express";
 import { createServer, Server } from "http";
-import { handleChatCompletions, handleModels, handleHealth } from "./routes.js";
+import { handleChatCompletions, handleModels, handleHealth, handleStats } from "./routes.js";
 import { apiKeyAuth, adminAuth } from "./auth.js";
 import { createAdminRouter } from "./admin.js";
 
@@ -80,6 +80,7 @@ function createApp(): Express {
 
   // Routes
   app.get("/health", handleHealth);
+  app.get("/stats", handleStats);
   app.get("/v1/models", handleModels);
   app.post("/v1/chat/completions", handleChatCompletions);
 
@@ -150,6 +151,9 @@ export async function stopServer(): Promise<void> {
   }
 
   return new Promise((resolve, reject) => {
+    // Forcefully close all idle/keep-alive connections so server.close()
+    // resolves promptly instead of waiting indefinitely for clients to close.
+    serverInstance!.closeAllConnections();
     serverInstance!.close((err) => {
       if (err) {
         reject(err);

@@ -66,6 +66,101 @@ export interface SubprocessEvents {
 
 const DEFAULT_TIMEOUT = 900000; // 15 minutes
 
+// ---------------------------------------------------------------------------
+// Concurrency limiter — sync semaphore for subprocess slots
+// ---------------------------------------------------------------------------
+
+function parsePositiveInt(raw: string | undefined, fallback: number, min: number): number {
+  if (raw === undefined) return fallback;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || parsed < min) return fallback;
+  return parsed;
+}
+
+const _maxConcurrent = parsePositiveInt(process.env.MAX_CONCURRENT_SUBPROCESSES, 8, 1);
+const _slotWaitTimeoutMs = parsePositiveInt(
+  process.env.SLOT_WAIT_TIMEOUT_MS ?? process.env.SLOT_QUEUE_TIMEOUT_MS,
+  30000,
+  0
+);
+const _maxQueueDepth = parsePositiveInt(process.env.SLOT_QUEUE_MAX_DEPTH, 20, 0);
+let _activeCount = 0;
+let _rejectedCount = 0;
+const _waitQueue: Array<() => void> = [];
+
+/**
+ * Acquire a subprocess slot, waiting up to timeoutMs for one to free up.
+ * Returns true if a slot was acquired, false if the wait timed out.
+ */
+export function acquireSlot(timeoutMs = _slotWaitTimeoutMs): Promise<boolean> {
+  if (_activeCount < _maxConcurrent) {
+    _activeCount++;
+    return Promise.resolve(true);
+  }
+  if (timeoutMs <= 0 || _waitQueue.length >= _maxQueueDepth) {
+    _rejectedCount++;
+    return Promise.resolve(false);
+  }
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    const onSlot = () => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        _activeCount++;
+        resolve(true);
+      }
+    };
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        const idx = _waitQueue.indexOf(onSlot);
+        if (idx >= 0) _waitQueue.splice(idx, 1);
+        _rejectedCount++;
+        resolve(false);
+      }
+    }, timeoutMs);
+    _waitQueue.push(onSlot);
+  });
+}
+
+/** Release a previously acquired slot and wake the next queued waiter. */
+export function releaseSlot(): void {
+  if (_activeCount > 0) _activeCount--;
+  const next = _waitQueue.shift();
+  if (next) next();
+}
+
+/** Current number of active subprocess slots in use. */
+export function activeCount(): number {
+  return _activeCount;
+}
+
+/** Number of requests currently waiting for a slot. */
+export function queueDepth(): number {
+  return _waitQueue.length;
+}
+
+/** Configured maximum concurrent subprocesses. */
+export function maxConcurrent(): number {
+  return _maxConcurrent;
+}
+
+/** Configured slot wait timeout in milliseconds. */
+export function slotWaitTimeoutMs(): number {
+  return _slotWaitTimeoutMs;
+}
+
+/** Configured maximum pending queue depth (SLOT_QUEUE_MAX_DEPTH). */
+export function maxQueueDepth(): number {
+  return _maxQueueDepth;
+}
+
+/** Cumulative count of requests rejected with 429 (slot wait timeout or queue full). */
+export function rejectedCount(): number {
+  return _rejectedCount;
+}
+
 /**
  * Detect authentication/authorization failures from CLI stderr or exit codes.
  * The CLI surfaces expired OAuth tokens as 401/authentication_error text on
@@ -315,6 +410,28 @@ export class ClaudeSubprocess extends EventEmitter {
    */
   async start(prompt: string, options: SubprocessOptions): Promise<void> {
     const args = this.buildArgs(options);
+
+    // Extract <system>...</system> blocks from prompt and forward via --append-system-prompt
+    // when small enough to fit safely in CLI argv and when user prompt text remains.
+    // This lets persona/system prompts take full effect while avoiding E2BIG or empty stdin.
+    const MAX_SYSTEM_ARG_BYTES = 16 * 1024;
+    const systemMatch = prompt.match(/<system>\n?([\s\S]*?)\n?<\/system>/g);
+    if (systemMatch) {
+      const systemContent = systemMatch
+        .map(m => m.replace(/^<system>\n?/, '').replace(/\n?<\/system>$/, ''))
+        .join('\n\n')
+        .trim();
+      const strippedPrompt = prompt.replace(/<system>\n?[\s\S]*?\n?<\/system>\n*/g, '').trim();
+      if (systemContent && strippedPrompt && Buffer.byteLength(systemContent, "utf8") <= MAX_SYSTEM_ARG_BYTES) {
+        const idx = args.indexOf('--append-system-prompt');
+        if (idx >= 0 && idx + 1 < args.length) {
+          args[idx + 1] = systemContent + '\n\n---\n\n' + args[idx + 1];
+        } else {
+          args.push('--append-system-prompt', systemContent);
+        }
+        prompt = strippedPrompt;
+      }
+    }
     const timeout = options.timeout || DEFAULT_TIMEOUT;
     if (process.env.DEBUG_SUBPROCESS) {
       console.error(`[Subprocess] args: ${JSON.stringify(args)}`);
@@ -350,7 +467,10 @@ export class ClaudeSubprocess extends EventEmitter {
           }
         });
 
-        // Pass prompt via stdin to avoid E2BIG on large inputs
+        // Pass prompt via stdin to avoid E2BIG on large inputs.
+        // Suppress EPIPE: fast-exit subprocesses (e.g. mock binaries in tests)
+        // may close their stdin end before we finish writing.
+        this.process.stdin?.on("error", () => {});
         this.process.stdin?.write(prompt);
         this.process.stdin?.end();
 
@@ -389,8 +509,12 @@ export class ClaudeSubprocess extends EventEmitter {
             console.error(`[Subprocess] Process closed with code: ${code}`);
           }
           this.clearTimeout();
-          // Process any remaining buffer
+          // Append newline before processing so an unterminated final line
+          // (no trailing \n from the CLI) isn't silently dropped by processBuffer's
+          // "keep incomplete line" logic — this is the most common cause of missing
+          // result events and the resulting empty-content responses.
           if (this.buffer.trim()) {
+            this.buffer += "\n";
             this.processBuffer();
           }
           this.emit("close", code);
@@ -411,7 +535,6 @@ export class ClaudeSubprocess extends EventEmitter {
   private buildArgs(options: SubprocessOptions): string[] {
     const args = [
       "--print", // Non-interactive mode
-      "--dangerously-skip-permissions", // Skip permission prompts
       "--output-format",
       "stream-json", // JSON streaming output
       "--verbose", // Required for stream-json
@@ -430,7 +553,14 @@ export class ClaudeSubprocess extends EventEmitter {
     if (options.disableBuiltinTools) {
       args.push("--tools", "");
     } else {
-      args.push("--append-system-prompt", OPENCLAW_TOOL_MAPPING_PROMPT);
+      args.push(
+        "--permission-mode",
+        "acceptEdits", // Auto-approve edit/write operations
+        "--allowed-tools",
+        "Read Bash Edit Write Grep Glob WebFetch WebSearch Task TodoWrite NotebookEdit", // Pre-approve safe tools so agents don't block on prompts
+        "--append-system-prompt",
+        OPENCLAW_TOOL_MAPPING_PROMPT
+      );
     }
 
     if (options.sessionId && options.resume) {
