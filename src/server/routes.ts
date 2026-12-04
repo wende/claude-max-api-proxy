@@ -746,6 +746,8 @@ async function handleStreamingResponse(
       resume: sessionCtx.resume,
       effort: cliInput.effort,
       disableBuiltinTools: cliInput.hasClientTools,
+      systemPrompt: cliInput.systemPrompt,
+      systemPromptMode: cliInput.systemPromptMode,
     }).catch((err: Error) => {
       // Spawn failure (e.g. ENOENT) — res.flushHeaders() was already called so
       // res.headersSent is true and the outer catch can't send a JSON error.
@@ -893,6 +895,8 @@ async function handleNonStreamingResponse(
         resume: sessionCtx.resume,
         effort: cliInput.effort,
         disableBuiltinTools: cliInput.hasClientTools,
+        systemPrompt: cliInput.systemPrompt,
+        systemPromptMode: cliInput.systemPromptMode,
       })
       .catch((error) => {
         res.status(500).json({

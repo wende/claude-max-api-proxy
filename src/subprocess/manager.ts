@@ -8,7 +8,7 @@
 import { spawn, spawnSync, ChildProcess } from "child_process";
 import { EventEmitter } from "events";
 import fs from "fs/promises";
-import { readFileSync } from "fs";
+import { readFileSync, readdirSync, rmSync } from "fs";
 import path from "path";
 import type {
   ClaudeCliMessage,
@@ -28,6 +28,7 @@ import {
 } from "../types/claude-cli.js";
 import type { ClaudeModel, CliImage, ClaudeEffort } from "../adapter/openai-to-cli.js";
 import os from "os";
+import { isOpenClawMappingEnabled } from "../adapter/system-prompt.js";
 
 export interface SubprocessOptions {
   model: ClaudeModel;
@@ -42,6 +43,10 @@ export interface SubprocessOptions {
   disableBuiltinTools?: boolean;
   /** Images to stage as temp files so Claude can Read them */
   images?: CliImage[];
+  /** Client system prompt (SYSTEM_PROMPT_MODE=append|replace), passed via a temp file */
+  systemPrompt?: string;
+  /** append: added to Claude Code's default system prompt; replace: replaces it */
+  systemPromptMode?: "append" | "replace";
 }
 
 /** Max size per image (decoded), 20 MB - generous but bounded */
@@ -397,6 +402,74 @@ function killProcessTree(
   }
 }
 
+// --- System prompt temp files ----------------------------------------------
+
+const SYSTEM_PROMPT_DIR_PREFIX = "cmap-sp-";
+/** Temp dirs of CLI processes that have not exited yet */
+const liveSystemPromptDirs = new Set<string>();
+
+function removeSystemPromptDir(dir: string): void {
+  liveSystemPromptDirs.delete(dir);
+  fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+}
+
+/**
+ * Synchronously remove all system prompt temp files still in use. Runs on
+ * process exit (e.g. SIGTERM on redeploy) so client prompts never outlive
+ * the proxy.
+ */
+export function cleanupLiveSystemPromptFiles(): void {
+  for (const dir of liveSystemPromptDirs) {
+    try {
+      rmSync(dir, { recursive: true, force: true });
+    } catch {}
+  }
+  liveSystemPromptDirs.clear();
+}
+
+/**
+ * Remove system prompt temp dirs left behind by an earlier crash (SIGKILL,
+ * OOM). Dir names carry the owning proxy's PID (cmap-sp-<pid>-XXXXXX); only
+ * dirs whose proxy process is gone are removed, so a second instance sharing
+ * the temp dir never deletes files of a live run.
+ */
+export function sweepStaleSystemPromptFiles(): number {
+  let removed = 0;
+  try {
+    const tmp = os.tmpdir();
+    for (const name of readdirSync(tmp)) {
+      const m = name.match(/^cmap-sp-(\d+)-/);
+      if (!m) continue;
+      const pid = Number(m[1]);
+      const dir = path.join(tmp, name);
+      if (pid === process.pid) {
+        // Our PID, but not one of our live runs: left over by an earlier
+        // process with the same PID (containers run the proxy as PID 1)
+        if (liveSystemPromptDirs.has(dir)) continue;
+      } else if (isProcessAlive(pid)) {
+        continue;
+      }
+      try {
+        rmSync(dir, { recursive: true, force: true });
+        removed++;
+      } catch {}
+    }
+  } catch {}
+  return removed;
+}
+
+function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    // EPERM: exists but belongs to another user - leave its files alone
+    return (err as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+process.on("exit", cleanupLiveSystemPromptFiles);
+
 export class ClaudeSubprocess extends EventEmitter {
   private process: ChildProcess | null = null;
   private buffer: string = "";
@@ -404,34 +477,48 @@ export class ClaudeSubprocess extends EventEmitter {
   private exitCode: number | null = null;
   private timeoutId: NodeJS.Timeout | null = null;
   private isKilled: boolean = false;
+  private systemPromptDir: string | null = null;
+  private systemPromptFile: string | null = null;
+
+  /**
+   * Write the client system prompt to a private (0600) temp file. Passed via
+   * --(append-)system-prompt-file because large prompts would hit the
+   * per-argument limit (E2BIG) and must not show up in process listings.
+   */
+  private async writeSystemPromptFile(text: string): Promise<string> {
+    this.systemPromptDir = await fs.mkdtemp(
+      path.join(os.tmpdir(), `${SYSTEM_PROMPT_DIR_PREFIX}${process.pid}-`)
+    );
+    liveSystemPromptDirs.add(this.systemPromptDir);
+    const file = path.join(this.systemPromptDir, "system-prompt.md");
+    await fs.writeFile(file, text, { encoding: "utf8", mode: 0o600 });
+    this.systemPromptFile = file;
+    return file;
+  }
+
+  private cleanupSystemPromptFile(): void {
+    const dir = this.systemPromptDir;
+    this.systemPromptDir = null;
+    this.systemPromptFile = null;
+    if (dir) removeSystemPromptDir(dir);
+  }
 
   /**
    * Start the Claude CLI subprocess with the given prompt
    */
   async start(prompt: string, options: SubprocessOptions): Promise<void> {
-    const args = this.buildArgs(options);
-
-    // Extract <system>...</system> blocks from prompt and forward via --append-system-prompt
-    // when small enough to fit safely in CLI argv and when user prompt text remains.
-    // This lets persona/system prompts take full effect while avoiding E2BIG or empty stdin.
-    const MAX_SYSTEM_ARG_BYTES = 16 * 1024;
-    const systemMatch = prompt.match(/<system>\n?([\s\S]*?)\n?<\/system>/g);
-    if (systemMatch) {
-      const systemContent = systemMatch
-        .map(m => m.replace(/^<system>\n?/, '').replace(/\n?<\/system>$/, ''))
-        .join('\n\n')
-        .trim();
-      const strippedPrompt = prompt.replace(/<system>\n?[\s\S]*?\n?<\/system>\n*/g, '').trim();
-      if (systemContent && strippedPrompt && Buffer.byteLength(systemContent, "utf8") <= MAX_SYSTEM_ARG_BYTES) {
-        const idx = args.indexOf('--append-system-prompt');
-        if (idx >= 0 && idx + 1 < args.length) {
-          args[idx + 1] = systemContent + '\n\n---\n\n' + args[idx + 1];
-        } else {
-          args.push('--append-system-prompt', systemContent);
-        }
-        prompt = strippedPrompt;
+    // Client system prompt (SYSTEM_PROMPT_MODE=append|replace) travels in a
+    // private temp file: no argv size limit (E2BIG), not visible in process
+    // listings, removed when the CLI exits.
+    if (options.systemPrompt && options.systemPromptMode) {
+      try {
+        await this.writeSystemPromptFile(options.systemPrompt);
+      } catch (err) {
+        this.cleanupSystemPromptFile();
+        throw err;
       }
     }
+    const args = this.buildArgs(options);
     const timeout = options.timeout || DEFAULT_TIMEOUT;
     if (process.env.DEBUG_SUBPROCESS) {
       console.error(`[Subprocess] args: ${JSON.stringify(args)}`);
@@ -456,6 +543,7 @@ export class ClaudeSubprocess extends EventEmitter {
         // Handle spawn errors (e.g., claude not found)
         this.process.on("error", (err) => {
           this.clearTimeout();
+          this.cleanupSystemPromptFile();
           if (err.message.includes("ENOENT")) {
             reject(
               new Error(
@@ -509,6 +597,7 @@ export class ClaudeSubprocess extends EventEmitter {
             console.error(`[Subprocess] Process closed with code: ${code}`);
           }
           this.clearTimeout();
+          this.cleanupSystemPromptFile();
           // Append newline before processing so an unterminated final line
           // (no trailing \n from the CLI) isn't silently dropped by processBuffer's
           // "keep incomplete line" logic — this is the most common cause of missing
@@ -524,6 +613,7 @@ export class ClaudeSubprocess extends EventEmitter {
         resolve();
       } catch (err) {
         this.clearTimeout();
+        this.cleanupSystemPromptFile();
         reject(err);
       }
     });
@@ -557,10 +647,23 @@ export class ClaudeSubprocess extends EventEmitter {
         "--permission-mode",
         "acceptEdits", // Auto-approve edit/write operations
         "--allowed-tools",
-        "Read Bash Edit Write Grep Glob WebFetch WebSearch Task TodoWrite NotebookEdit", // Pre-approve safe tools so agents don't block on prompts
-        "--append-system-prompt",
-        OPENCLAW_TOOL_MAPPING_PROMPT
+        "Read Bash Edit Write Grep Glob WebFetch WebSearch Task TodoWrite NotebookEdit" // Pre-approve safe tools so agents don't block on prompts
       );
+    }
+
+    // Client system prompt (SYSTEM_PROMPT_MODE=append|replace): replace swaps
+    // out Claude Code's default system prompt, append adds to it.
+    if (this.systemPromptFile && options.systemPromptMode === "replace") {
+      args.push("--system-prompt-file", this.systemPromptFile);
+    } else if (this.systemPromptFile) {
+      args.push("--append-system-prompt-file", this.systemPromptFile);
+    }
+
+    // The OpenClaw mapping points tool names at Bash/Read/... - meaningless
+    // when the client brings its own tools, and unneeded for non-OpenClaw
+    // clients (OPENCLAW_TOOL_MAPPING=off).
+    if (!options.disableBuiltinTools && isOpenClawMappingEnabled()) {
+      args.push("--append-system-prompt", OPENCLAW_TOOL_MAPPING_PROMPT);
     }
 
     if (options.sessionId && options.resume) {

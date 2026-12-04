@@ -14,6 +14,8 @@ import path from "path";
 import { startServer, stopServer } from "./index.js";
 import { verifyClaude } from "../subprocess/manager.js";
 import { initApiKey, initAdminKey } from "./auth.js";
+import { sweepStaleSystemPromptFiles } from "../subprocess/manager.js";
+import { getSystemPromptMode, isOpenClawMappingEnabled } from "../adapter/system-prompt.js";
 
 /**
  * Minimal .env loader: only sets variables that are not already present in
@@ -86,6 +88,14 @@ async function main(): Promise<void> {
     console.log("[Auth] Admin endpoints (/admin/*): ENABLED (dedicated PROXY_ADMIN_KEY)");
   } else if (keyStatus.enabled) {
     console.log("[Auth] Admin endpoints (/admin/*): ENABLED (falls back to PROXY_API_KEY)");
+  }
+
+  console.log(
+    `[Prompt] System prompt mode: ${getSystemPromptMode()} | OpenClaw tool mapping: ${isOpenClawMappingEnabled() ? "on" : "off"}`
+  );
+  const swept = sweepStaleSystemPromptFiles();
+  if (swept > 0) {
+    console.log(`[Prompt] Removed ${swept} stale system prompt temp dir(s)`);
   }
 
   // Verify Claude CLI
