@@ -11,8 +11,8 @@
 import { existsSync, readdirSync, readFileSync } from "fs";
 import { homedir } from "os";
 import path from "path";
-import { startServer, stopServer } from "./index.js";
-import { verifyClaude } from "../subprocess/manager.js";
+import { startServer, stopServer, getBodyLimit } from "./index.js";
+import { verifyClaude, isExternalMcpAllowed, isClaudeMemoryEnabled } from "../subprocess/manager.js";
 import { initApiKey, initAdminKey } from "./auth.js";
 
 /**
@@ -119,6 +119,21 @@ async function main(): Promise<void> {
     console.log("  guidance message until you log in via the admin API:");
     console.log("    POST /admin/relogin/start  ->  open URL in browser");
     console.log("    POST /admin/relogin/complete  ->  submit the code\n");
+  }
+
+  console.log(
+    isExternalMcpAllowed()
+      ? "[MCP] WARNING: ALLOW_EXTERNAL_MCP=on - the CLI loads external MCP servers incl. claude.ai connectors of this account"
+      : "[MCP] External MCP servers and claude.ai connectors: blocked"
+  );
+  console.log(
+    isClaudeMemoryEnabled()
+      ? "[Memory] Claude Code auto-memory: ON (shared by all callers of this proxy)"
+      : "[Memory] Claude Code auto-memory: off"
+  );
+  console.log(`[HTTP] Max request body: ${getBodyLimit()}`);
+  if (process.env.DEBUG_BODY) {
+    console.log("[Debug] WARNING: DEBUG_BODY is set - request bodies (chat content) are logged.");
   }
 
   // Start server
