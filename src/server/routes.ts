@@ -26,6 +26,8 @@ import {
   createDoneChunk,
 } from "../adapter/cli-to-openai.js";
 import { getSession, setSession, clearSession, rotateIfExhausted, markSuccess } from "../subprocess/session-store.js";
+import { AUTH_ERROR, UPSTREAM_ERROR, cliErrorInfo, errorBody, logCliError, sendError } from "./errors.js";
+import type { CliErrorInfo } from "./errors.js";
 import type { OpenAIChatRequest, OpenAIToolCall } from "../types/openai.js";
 import type { ClaudeCliAssistant, ClaudeCliResult, ClaudeCliStreamEvent } from "../types/claude-cli.js";
 
@@ -51,21 +53,6 @@ function hasClaudeCredentials(): boolean {
     return false;
   }
 }
-
-/**
- * User-facing guidance when the Claude CLI's OAuth session has expired.
- * Returned as a normal assistant message instead of a raw 500 so the user
- * sees actionable steps directly in their chat client.
- */
-const AUTH_EXPIRED_MESSAGE = [
-  "Claude CLI authentication on the server has expired — requests cannot be processed right now.",
-  "",
-  "To re-authenticate via the Admin API (no SSH/container access required):",
-  "1. Call `POST /admin/relogin/start` (with your admin key) to get the login URL.",
-  "2. Open the URL in a browser and authorize your Claude account.",
-  "3. Submit the returned code via `POST /admin/relogin/complete`.",
-  "4. Chat requests will work again immediately once credentials are saved.",
-].join("\n");
 
 /**
  * Parse a <tool_call>{...}</tool_call> envelope from Claude's text output.
@@ -95,22 +82,14 @@ function nextToolCallId(): string {
   return `call_${Date.now().toString(36)}${(toolCallSeq++).toString(36)}`;
 }
 
-/** Build an OpenAI-style assistant message body (non-streaming) */
-function authExpiredResponse(requestId: string, model: string) {
-  return {
-    id: `chatcmpl-${requestId}`,
-    object: "chat.completion",
-    created: Math.floor(Date.now() / 1000),
-    model,
-    choices: [
-      {
-        index: 0,
-        message: { role: "assistant", content: AUTH_EXPIRED_MESSAGE },
-        finish_reason: "stop",
-      },
-    ],
-    usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
-  };
+/**
+ * Error for a CLI process that failed without a usable result: outage page,
+ * expired login, or a generic failure with the given message.
+ */
+function processErrorInfo(subprocess: ClaudeSubprocess, message: string, status = 502): CliErrorInfo {
+  if (subprocess.hasUpstreamBlock()) return UPSTREAM_ERROR;
+  if (subprocess.hasAuthError()) return AUTH_ERROR;
+  return { status, body: errorBody(message, "api_error", null) };
 }
 
 interface SessionContext {
@@ -196,28 +175,7 @@ export async function handleChatCompletions(
     // letting the request run into the CLI's onboarding failure
     if (!hasClaudeCredentials()) {
       console.error("[Auth] No Claude credentials found - prompting admin to run the relogin flow");
-      const guidance = authExpiredResponse(requestId, requestedModel);
-      if (stream) {
-        res.setHeader("Content-Type", "text/event-stream");
-        res.setHeader("Cache-Control", "no-cache");
-        res.setHeader("Connection", "keep-alive");
-        res.flushHeaders();
-        const chunk = {
-          id: guidance.id,
-          object: "chat.completion.chunk",
-          created: guidance.created,
-          model: guidance.model,
-          choices: [
-            { index: 0, delta: { role: "assistant", content: guidance.choices[0].message.content }, finish_reason: null },
-          ],
-        };
-        res.write(`data: ${JSON.stringify(chunk)}\n\n`);
-        res.write(`data: ${JSON.stringify(createDoneChunk(requestId, guidance.model))}\n\n`);
-        res.write("data: [DONE]\n\n");
-        res.end();
-      } else {
-        res.json(guidance);
-      }
+      sendError(res, AUTH_ERROR, stream);
       return;
     }
 
@@ -486,6 +444,18 @@ async function handleStreamingResponse(
 
     subprocess.on("result", (result: ClaudeCliResult) => {
       isComplete = true;
+      // CLI failed before the model said anything ("Prompt is too long",
+      // usage limit, unknown model, expired login, outage page ...): answer
+      // with an error event instead of passing the CLI's error text off as
+      // the assistant's reply. After partial output the text is kept.
+      const cliError = cliErrorInfo(result);
+      if (cliError && !hasEmittedText && !accumulatedText && !res.writableEnded) {
+        if (sessionCtx.resume && sessionCtx.sessionKey) clearSession(sessionCtx.sessionKey);
+        logCliError("Streaming", cliError);
+        sendError(res, cliError, true);
+        resolve();
+        return;
+      }
       if (sessionCtx.sessionKey && cliInput.sessionId) {
         setSession(sessionCtx.sessionKey, cliInput.sessionId, sessionCtx.messageCount);
       }
@@ -611,48 +581,11 @@ async function handleStreamingResponse(
       if (sessionCtx.resume && sessionCtx.sessionKey) {
         clearSession(sessionCtx.sessionKey);
       }
-      if (subprocess.hasAuthError()) {
-        console.error("[Auth] Claude CLI authentication expired - user notified in chat");
-        if (!res.writableEnded) {
-          const chunk = {
-            id: `chatcmpl-${requestId}`,
-            object: "chat.completion.chunk",
-            created: Math.floor(Date.now() / 1000),
-            model: lastModel,
-            choices: [{ index: 0, delta: { role: "assistant", content: AUTH_EXPIRED_MESSAGE }, finish_reason: null }],
-          };
-          res.write(`data: ${JSON.stringify(chunk)}\n\n`);
-          res.write(`data: ${JSON.stringify(createDoneChunk(requestId, lastModel))}\n\n`);
-          res.write("data: [DONE]\n\n");
-          res.end();
-        }
-        resolve();
-        return;
-      }
-      if (!res.writableEnded) {
-        // Guard: ensure at least one content chunk is emitted so Hermes never
-        // receives empty content (which triggers a retry loop in agent threads).
-        // Error path was previously uncovered by the tool-only placeholder fix.
-        if (!hasEmittedText) {
-          console.warn(`[Streaming] Error on empty turn ${requestId} — injecting error placeholder`);
-          const placeholderChunk = {
-            id: `chatcmpl-${requestId}`,
-            object: "chat.completion.chunk",
-            created: Math.floor(Date.now() / 1000),
-            model: lastModel,
-            choices: [{
-              index: 0,
-              delta: { role: "assistant", content: `[Error: ${error.message}]` },
-              finish_reason: null,
-            }],
-          };
-          res.write(`data: ${JSON.stringify(placeholderChunk)}\n\n`);
-        }
-        const errorDoneChunk = createDoneChunk(requestId, lastModel);
-        res.write(`data: ${JSON.stringify(errorDoneChunk)}\n\n`);
-        res.write("data: [DONE]\n\n");
-        res.end();
-      }
+      // A real error event instead of an "[Error: ...]" text chunk: clients
+      // must not store the failure as the assistant's reply
+      const info = processErrorInfo(subprocess, error.message, 500);
+      logCliError("Streaming", info);
+      sendError(res, info, true);
       resolve();
     });
 
@@ -662,41 +595,16 @@ async function handleStreamingResponse(
         clearSession(sessionCtx.sessionKey);
       }
       if (!res.writableEnded) {
-        if (subprocess.hasAuthError()) {
-          console.error("[Auth] Claude CLI authentication expired - user notified in chat");
-          const chunk = {
-            id: `chatcmpl-${requestId}`,
-            object: "chat.completion.chunk",
-            created: Math.floor(Date.now() / 1000),
-            model: lastModel,
-            choices: [{ index: 0, delta: { role: "assistant", content: AUTH_EXPIRED_MESSAGE }, finish_reason: null }],
-          };
-          res.write(`data: ${JSON.stringify(chunk)}\n\n`);
-          res.write(`data: ${JSON.stringify(createDoneChunk(requestId, lastModel))}\n\n`);
-          res.write("data: [DONE]\n\n");
-          res.end();
+        if (!isComplete && (code !== 0 || subprocess.hasAuthError() || subprocess.hasUpstreamBlock())) {
+          // Abnormal exit without a result: an error event - also after
+          // partial output, so a cut-off answer does not look complete
+          const info = processErrorInfo(subprocess, `Claude CLI exited with code ${code} without a result`);
+          logCliError("Streaming", info);
+          sendError(res, info, true);
           resolve();
           return;
         }
-        if (code !== 0 && !isComplete) {
-          // Abnormal exit without result — guard against empty content before
-          // emitting the error payload (close path was uncovered by Option A fix).
-          if (!hasEmittedText) {
-            console.warn(`[Streaming] Abnormal close (code=${code}) on empty turn ${requestId} — injecting error placeholder`);
-            const placeholderChunk = {
-              id: `chatcmpl-${requestId}`,
-              object: "chat.completion.chunk",
-              created: Math.floor(Date.now() / 1000),
-              model: lastModel,
-              choices: [{
-                index: 0,
-                delta: { role: "assistant", content: `[Error: process exited with code ${code}]` },
-                finish_reason: null,
-              }],
-            };
-            res.write(`data: ${JSON.stringify(placeholderChunk)}\n\n`);
-          }
-        } else if (!isComplete && !hasEmittedText) {
+        if (!isComplete && !hasEmittedText) {
           // Process exited cleanly but result event never fired — the primary
           // context-saturation signal. Apply the circuit breaker so repeated
           // silent exits rotate the session after N empties.
@@ -716,19 +624,14 @@ async function handleStreamingResponse(
             };
             res.write(`data: ${JSON.stringify(resetChunk)}\n\n`);
           } else {
-            console.warn(`[Streaming] Silent exit on empty turn ${requestId} — injecting placeholder`);
-            const placeholderChunk = {
-              id: `chatcmpl-${requestId}`,
-              object: "chat.completion.chunk",
-              created: Math.floor(Date.now() / 1000),
-              model: lastModel,
-              choices: [{
-                index: 0,
-                delta: { role: "assistant", content: "[Processing complete]" },
-                finish_reason: null,
-              }],
+            const info: CliErrorInfo = {
+              status: 502,
+              body: errorBody("Claude CLI ended without a response", "api_error", "empty_response"),
             };
-            res.write(`data: ${JSON.stringify(placeholderChunk)}\n\n`);
+            logCliError("Streaming", info);
+            sendError(res, info, true);
+            resolve();
+            return;
           }
         }
         const closeDoneChunk = createDoneChunk(requestId, lastModel);
@@ -747,30 +650,10 @@ async function handleStreamingResponse(
       effort: cliInput.effort,
       disableBuiltinTools: cliInput.hasClientTools,
     }).catch((err: Error) => {
-      // Spawn failure (e.g. ENOENT) — res.flushHeaders() was already called so
-      // res.headersSent is true and the outer catch can't send a JSON error.
-      // Handle it here to avoid leaking the SSE connection.
+      // Spawn failure (e.g. ENOENT) — the SSE headers are already out, so
+      // answer with an error event instead of leaking the connection
       console.error("[Streaming] Subprocess start error:", err.message);
-      if (!res.writableEnded) {
-        if (!hasEmittedText) {
-          const placeholderChunk = {
-            id: `chatcmpl-${requestId}`,
-            object: "chat.completion.chunk",
-            created: Math.floor(Date.now() / 1000),
-            model: lastModel,
-            choices: [{
-              index: 0,
-              delta: { role: "assistant", content: `[Error: ${err.message}]` },
-              finish_reason: null,
-            }],
-          };
-          res.write(`data: ${JSON.stringify(placeholderChunk)}\n\n`);
-        }
-        const spawnErrDoneChunk = createDoneChunk(requestId, lastModel);
-        res.write(`data: ${JSON.stringify(spawnErrDoneChunk)}\n\n`);
-        res.write("data: [DONE]\n\n");
-        res.end();
-      }
+      sendError(res, { status: 502, body: errorBody(err.message, "api_error", "cli_start_failed") }, true);
       resolve();
     });
   });
@@ -816,23 +699,23 @@ async function handleNonStreamingResponse(
       if (sessionCtx.resume && sessionCtx.sessionKey) {
         clearSession(sessionCtx.sessionKey);
       }
-      if (subprocess.hasAuthError()) {
-        console.error("[Auth] Claude CLI authentication expired - user notified in chat");
-        res.json(authExpiredResponse(requestId, requestedModel));
-        resolve();
-        return;
-      }
-      res.status(500).json({
-        error: {
-          message: error.message,
-          type: "server_error",
-          code: null,
-        },
-      });
+      const info = processErrorInfo(subprocess, error.message, 500);
+      logCliError("NonStreaming", info);
+      sendError(res, info, false);
       resolve();
     });
 
     subprocess.on("close", (code: number | null) => {
+      const cliError = cliErrorInfo(finalResult);
+      if (cliError) {
+        // CLI failure ("Prompt is too long", limit, unknown model ...): HTTP
+        // error instead of a 200 with the error text as assistant content
+        if (sessionCtx.resume && sessionCtx.sessionKey) clearSession(sessionCtx.sessionKey);
+        logCliError("NonStreaming", cliError);
+        sendError(res, cliError, false);
+        resolve();
+        return;
+      }
       if (finalResult) {
         if (sessionCtx.sessionKey && cliInput.sessionId) {
           setSession(sessionCtx.sessionKey, cliInput.sessionId, sessionCtx.messageCount);
@@ -867,20 +750,9 @@ async function handleNonStreamingResponse(
         if (sessionCtx.resume && sessionCtx.sessionKey) {
           clearSession(sessionCtx.sessionKey);
         }
-        if (!res.headersSent) {
-          if (subprocess.hasAuthError()) {
-            console.error("[Auth] Claude CLI authentication expired - user notified in chat");
-            res.json(authExpiredResponse(requestId, requestedModel));
-          } else {
-            res.status(500).json({
-              error: {
-                message: `Claude CLI exited with code ${code} without response`,
-                type: "server_error",
-                code: null,
-              },
-            });
-          }
-        }
+        const info = processErrorInfo(subprocess, `Claude CLI exited with code ${code} without a response`);
+        logCliError("NonStreaming", info);
+        sendError(res, info, false);
       }
       resolve();
     });
