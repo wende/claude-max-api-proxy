@@ -9,6 +9,8 @@
  */
 
 import { existsSync, readdirSync, readFileSync } from "fs";
+import { homedir } from "os";
+import path from "path";
 import { startServer, stopServer } from "./index.js";
 import { verifyClaude } from "../subprocess/manager.js";
 import { initApiKey, initAdminKey } from "./auth.js";
@@ -98,8 +100,8 @@ async function main(): Promise<void> {
   // Check for credentials. The CLI can also store them in the OS keychain,
   // which we can't inspect - so a missing config dir is a warning, not fatal.
   console.log("Checking authentication...");
-  const home = process.env.HOME || "";
-  const configDir = process.env.CLAUDE_CONFIG_DIR || (home ? `${home}/.claude` : "");
+  const home = process.env.HOME || process.env.USERPROFILE || homedir() || "";
+  const configDir = process.env.CLAUDE_CONFIG_DIR || (home ? path.join(home, ".claude") : "");
   let hasCredentials = false;
   try {
     hasCredentials =
@@ -125,6 +127,9 @@ async function main(): Promise<void> {
     console.log("\nServer ready. Test with:");
     console.log(`  curl -X POST http://localhost:${port}/v1/chat/completions \\`);
     console.log(`    -H "Content-Type: application/json" \\`);
+    if (keyStatus.enabled) {
+      console.log(`    -H "Authorization: Bearer ${keyStatus.generated ? keyStatus.key : "<PROXY_API_KEY>"}" \\`);
+    }
     console.log(`    -d '{"model": "claude-sonnet-4", "messages": [{"role": "user", "content": "Hello!"}]}'`);
     console.log("\nPress Ctrl+C to stop.\n");
   } catch (err) {

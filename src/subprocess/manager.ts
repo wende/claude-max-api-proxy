@@ -24,8 +24,45 @@ import {
   isToolUseBlockStart,
   isInputJsonDelta,
   isContentBlockStop,
+  isThinkingDelta,
 } from "../types/claude-cli.js";
-import type { ClaudeModel } from "../adapter/openai-to-cli.js";
+import type { ClaudeModel, CliImage, ClaudeEffort } from "../adapter/openai-to-cli.js";
+import os from "os";
+
+export interface SubprocessOptions {
+  model: ClaudeModel;
+  sessionId?: string;
+  /** Resume an existing persisted session (sessionId) instead of creating a new one */
+  resume?: boolean;
+  cwd?: string;
+  timeout?: number;
+  /** Reasoning effort passed through to the CLI via --effort */
+  effort?: ClaudeEffort;
+  /** Disable all built-in CLI tools (when the client provides its own tool list) */
+  disableBuiltinTools?: boolean;
+  /** Images to stage as temp files so Claude can Read them */
+  images?: CliImage[];
+}
+
+/** Max size per image (decoded), 20 MB - generous but bounded */
+const MAX_IMAGE_BYTES = 20 * 1024 * 1024;
+
+const MIME_TO_EXT: Record<string, string> = {
+  "image/png": ".png",
+  "image/jpeg": ".jpg",
+  "image/jpg": ".jpg",
+  "image/gif": ".gif",
+  "image/webp": ".webp",
+};
+
+export interface SubprocessEvents {
+  message: (msg: ClaudeCliMessage) => void;
+  assistant: (msg: ClaudeCliAssistant) => void;
+  result: (result: ClaudeCliResult) => void;
+  error: (error: Error) => void;
+  close: (code: number | null) => void;
+  raw: (line: string) => void;
+}
 
 const DEFAULT_TIMEOUT = 900000; // 15 minutes
 
@@ -33,9 +70,20 @@ const DEFAULT_TIMEOUT = 900000; // 15 minutes
 // Concurrency limiter — sync semaphore for subprocess slots
 // ---------------------------------------------------------------------------
 
-const _maxConcurrent = parseInt(process.env.MAX_CONCURRENT_SUBPROCESSES ?? "8", 10);
-const _slotWaitTimeoutMs = parseInt(process.env.SLOT_WAIT_TIMEOUT_MS ?? process.env.SLOT_QUEUE_TIMEOUT_MS ?? "30000", 10);
-const _maxQueueDepth = parseInt(process.env.SLOT_QUEUE_MAX_DEPTH ?? "20", 10);
+function parsePositiveInt(raw: string | undefined, fallback: number, min: number): number {
+  if (raw === undefined) return fallback;
+  const parsed = Number.parseInt(raw, 10);
+  if (!Number.isFinite(parsed) || parsed < min) return fallback;
+  return parsed;
+}
+
+const _maxConcurrent = parsePositiveInt(process.env.MAX_CONCURRENT_SUBPROCESSES, 8, 1);
+const _slotWaitTimeoutMs = parsePositiveInt(
+  process.env.SLOT_WAIT_TIMEOUT_MS ?? process.env.SLOT_QUEUE_TIMEOUT_MS,
+  30000,
+  0
+);
+const _maxQueueDepth = parsePositiveInt(process.env.SLOT_QUEUE_MAX_DEPTH, 20, 0);
 let _activeCount = 0;
 let _rejectedCount = 0;
 const _waitQueue: Array<() => void> = [];
@@ -135,15 +183,75 @@ export function isAuthError(stderr: string, exitCode: number | null): boolean {
   );
 }
 
-export interface SubprocessOptions {
-  model: ClaudeModel;
-  sessionId?: string;
-  /** Resume an existing persisted session (sessionId) instead of creating a new one */
-  resume?: boolean;
-  cwd?: string;
-  timeout?: number;
+/**
+ * Stage request images as temp files so the CLI can read them via the Read tool.
+ * Returns absolute file paths. Caller is responsible for cleanup.
+ * Remote URLs are downloaded (5s timeout, bounded size).
+ */
+export async function stageImages(images: CliImage[]): Promise<string[]> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "cmap-img-"));
+  const paths: string[] = [];
+
+  for (let i = 0; i < images.length; i++) {
+    const img = images[i];
+    try {
+      let buffer: Buffer;
+      let mime = img.mimeType;
+
+      if (img.sourceUrl) {
+        const res = await fetch(img.sourceUrl, {
+          signal: AbortSignal.timeout(5000),
+        });
+        if (!res.ok || !res.body) continue;
+        const contentLength = Number(res.headers.get("content-length") || 0);
+        if (contentLength > MAX_IMAGE_BYTES) continue;
+        mime = mime || res.headers.get("content-type") || "";
+        // Enforce the size limit while streaming: abort as soon as the body
+        // exceeds MAX_IMAGE_BYTES instead of buffering unbounded data first
+        const chunks: Buffer[] = [];
+        let received = 0;
+        let tooLarge = false;
+        for await (const chunk of res.body) {
+          received += (chunk as Buffer).length;
+          if (received > MAX_IMAGE_BYTES) {
+            tooLarge = true;
+            break;
+          }
+          chunks.push(Buffer.from(chunk));
+        }
+        if (tooLarge) continue;
+        buffer = Buffer.concat(chunks);
+      } else {
+        buffer = Buffer.from(img.data, "base64");
+      }
+
+      if (buffer.length === 0 || buffer.length > MAX_IMAGE_BYTES) continue;
+      const normalizedMime = mime.split(";")[0].trim().toLowerCase();
+      const ext = MIME_TO_EXT[normalizedMime] || ".png";
+      const file = path.join(dir, `image-${i + 1}${ext}`);
+      await fs.writeFile(file, buffer);
+      paths.push(file);
+    } catch {
+      // Skip broken images silently - prompt text still goes through
+    }
+  }
+
+  if (paths.length === 0) {
+    await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+
+  return paths;
 }
 
+/** Best-effort cleanup of staged image files (whole temp dir) */
+export async function cleanupImages(paths: string[]): Promise<void> {
+  const dirs = new Set(paths.map((p) => path.dirname(p)));
+  for (const dir of dirs) {
+    if (dir.includes("cmap-img-")) {
+      await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+}
 
 /**
  * System prompt appended to Claude CLI to map OpenClaw tool names to Claude Code equivalents.
@@ -204,7 +312,7 @@ const OPENCLAW_TOOL_MAPPING_PROMPT = [
  */
 let resolvedClaudeBin: { bin: string; shell: boolean } | null = null;
 
-function resolveClaudeBin(): { bin: string; shell: boolean } {
+export function resolveClaudeBin(): { bin: string; shell: boolean } {
   if (process.env.CLAUDE_BIN) {
     // Environment overrides are intentionally not cached. This lets callers
     // temporarily select a binary without contaminating later resolutions.
@@ -303,25 +411,26 @@ export class ClaudeSubprocess extends EventEmitter {
   async start(prompt: string, options: SubprocessOptions): Promise<void> {
     const args = this.buildArgs(options);
 
-    // Extract <system>...</system> blocks from prompt and forward via --append-system-prompt.
-    // This makes Hermes profile personas actually take effect (otherwise they'd just be
-    // wrapped inside the user message and Claude would respond as its default identity).
+    // Extract <system>...</system> blocks from prompt and forward via --append-system-prompt
+    // when small enough to fit safely in CLI argv and when user prompt text remains.
+    // This lets persona/system prompts take full effect while avoiding E2BIG or empty stdin.
+    const MAX_SYSTEM_ARG_BYTES = 16 * 1024;
     const systemMatch = prompt.match(/<system>\n?([\s\S]*?)\n?<\/system>/g);
     if (systemMatch) {
       const systemContent = systemMatch
         .map(m => m.replace(/^<system>\n?/, '').replace(/\n?<\/system>$/, ''))
         .join('\n\n')
         .trim();
-      if (systemContent) {
+      const strippedPrompt = prompt.replace(/<system>\n?[\s\S]*?\n?<\/system>\n*/g, '').trim();
+      if (systemContent && strippedPrompt && Buffer.byteLength(systemContent, "utf8") <= MAX_SYSTEM_ARG_BYTES) {
         const idx = args.indexOf('--append-system-prompt');
         if (idx >= 0 && idx + 1 < args.length) {
           args[idx + 1] = systemContent + '\n\n---\n\n' + args[idx + 1];
         } else {
           args.push('--append-system-prompt', systemContent);
         }
+        prompt = strippedPrompt;
       }
-      // Strip the system blocks from the user prompt so they aren't shown twice
-      prompt = prompt.replace(/<system>\n?[\s\S]*?\n?<\/system>\n*/g, '').trim();
     }
     const timeout = options.timeout || DEFAULT_TIMEOUT;
     if (process.env.DEBUG_SUBPROCESS) {
@@ -432,14 +541,27 @@ export class ClaudeSubprocess extends EventEmitter {
       "--include-partial-messages", // Enable streaming chunks
       "--model",
       options.model, // Model alias (opus/sonnet/haiku)
-      "--permission-mode",
-      "acceptEdits", // Auto-approve edit/write operations
-      "--allowed-tools",
-      "Read Bash Edit Write Grep Glob WebFetch WebSearch Task TodoWrite NotebookEdit", // Pre-approve safe tools so agents don't block on prompts
-      "--append-system-prompt",
-      OPENCLAW_TOOL_MAPPING_PROMPT,
       // Prompt is passed via stdin (avoids E2BIG on large inputs)
     ];
+
+    if (options.effort) {
+      args.push("--effort", options.effort);
+    }
+
+    // Client-provided tools (OpenAI function calling): the CLI must NOT execute
+    // anything itself - no Bash, no Read, nothing. Execution happens client-side.
+    if (options.disableBuiltinTools) {
+      args.push("--tools", "");
+    } else {
+      args.push(
+        "--permission-mode",
+        "acceptEdits", // Auto-approve edit/write operations
+        "--allowed-tools",
+        "Read Bash Edit Write Grep Glob WebFetch WebSearch Task TodoWrite NotebookEdit", // Pre-approve safe tools so agents don't block on prompts
+        "--append-system-prompt",
+        OPENCLAW_TOOL_MAPPING_PROMPT
+      );
+    }
 
     if (options.sessionId && options.resume) {
       // Continue a previously persisted session — avoids replaying full history
@@ -492,6 +614,9 @@ export class ClaudeSubprocess extends EventEmitter {
         if (isContentDelta(message)) {
           // Emit content delta for streaming (text_delta only)
           this.emit("content_delta", message as ClaudeCliStreamEvent);
+        } else if (isThinkingDelta(message)) {
+          // Extended thinking stream (visible when effort > default)
+          this.emit("thinking_delta", message as unknown as ClaudeCliStreamEvent);
         } else if (isAssistantMessage(message)) {
           this.emit("assistant", message);
         } else if (isResultMessage(message)) {

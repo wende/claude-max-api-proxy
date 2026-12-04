@@ -64,7 +64,10 @@ export function clearSession(key: string): void {
   streaks.delete(key);
 }
 
-const EMPTY_THRESHOLD = Number(process.env.EMPTY_CONTENT_THRESHOLD ?? 2);
+const rawEmptyThreshold = Number(process.env.EMPTY_CONTENT_THRESHOLD ?? 2);
+const EMPTY_THRESHOLD = Number.isFinite(rawEmptyThreshold) && rawEmptyThreshold >= 1
+  ? Math.floor(rawEmptyThreshold)
+  : 2;
 
 /**
  * Increment the empty-response streak for a session key. Deletes the entry

@@ -38,11 +38,14 @@ async function assertClaudeAuth(): Promise<void> {
   }
 
   const hasApiKey = Boolean(process.env.ANTHROPIC_API_KEY);
-  const sessionsDir = join(homedir(), ".claude", "sessions");
+  const configDir = process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
+  const sessionsDir = join(configDir, "sessions");
   const hasSessions =
     existsSync(sessionsDir) && readdirSync(sessionsDir).length > 0;
+  const hasConfigJson =
+    existsSync(configDir) && readdirSync(configDir).some((f) => f.endsWith(".json"));
 
-  if (!hasApiKey && !hasSessions) {
+  if (!hasApiKey && !hasSessions && !hasConfigJson) {
     console.error("\nERROR: Claude CLI is not authenticated.");
     console.error("  Option A — OAuth login: run `claude login`");
     console.error(
