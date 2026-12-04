@@ -179,10 +179,17 @@ export function messagesToPrompt(
         parts.push(text);
         break;
 
-      case "assistant":
-        // Previous assistant responses for context
-        parts.push(`<previous_response>\n${text}\n</previous_response>\n`);
+      case "assistant": {
+        // Previous assistant responses for context (preserve requested tool_calls too)
+        const toolCallLines = (msg.tool_calls || []).map(
+          (tc) => `<tool_call>${JSON.stringify({ name: tc.function.name, arguments: tc.function.arguments })}</tool_call>`
+        );
+        const body = [text, ...toolCallLines].filter(Boolean).join("\n");
+        if (body) {
+          parts.push(`<previous_response>\n${body}\n</previous_response>\n`);
+        }
         break;
+      }
 
       case "tool":
         // Client-executed tool results (OpenWebUI sends role="tool")

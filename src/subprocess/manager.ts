@@ -131,13 +131,18 @@ export async function stageImages(images: CliImage[]): Promise<string[]> {
       }
 
       if (buffer.length === 0 || buffer.length > MAX_IMAGE_BYTES) continue;
-      const ext = MIME_TO_EXT[mime] || ".png";
+      const normalizedMime = mime.split(";")[0].trim().toLowerCase();
+      const ext = MIME_TO_EXT[normalizedMime] || ".png";
       const file = path.join(dir, `image-${i + 1}${ext}`);
       await fs.writeFile(file, buffer);
       paths.push(file);
     } catch {
       // Skip broken images silently - prompt text still goes through
     }
+  }
+
+  if (paths.length === 0) {
+    await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
   }
 
   return paths;
@@ -212,7 +217,7 @@ const OPENCLAW_TOOL_MAPPING_PROMPT = [
  */
 let resolvedClaudeBin: { bin: string; shell: boolean } | null = null;
 
-function resolveClaudeBin(): { bin: string; shell: boolean } {
+export function resolveClaudeBin(): { bin: string; shell: boolean } {
   if (process.env.CLAUDE_BIN) {
     // Environment overrides are intentionally not cached. This lets callers
     // temporarily select a binary without contaminating later resolutions.
@@ -413,8 +418,6 @@ export class ClaudeSubprocess extends EventEmitter {
       "--include-partial-messages", // Enable streaming chunks
       "--model",
       options.model, // Model alias (opus/sonnet/haiku)
-      "--append-system-prompt",
-      OPENCLAW_TOOL_MAPPING_PROMPT,
       // Prompt is passed via stdin (avoids E2BIG on large inputs)
     ];
 
@@ -426,6 +429,8 @@ export class ClaudeSubprocess extends EventEmitter {
     // anything itself - no Bash, no Read, nothing. Execution happens client-side.
     if (options.disableBuiltinTools) {
       args.push("--tools", "");
+    } else {
+      args.push("--append-system-prompt", OPENCLAW_TOOL_MAPPING_PROMPT);
     }
 
     if (options.sessionId && options.resume) {

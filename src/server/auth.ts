@@ -61,11 +61,12 @@ let configuredAdminKey: string | null = null;
  */
 export function initAdminKey(): { configured: boolean; fallback: boolean } {
   const raw = process.env.PROXY_ADMIN_KEY?.trim();
-  if (raw) {
-    configuredAdminKey = raw;
-    return { configured: true, fallback: false };
+  if (!raw || raw.toLowerCase() === "off") {
+    configuredAdminKey = null;
+    return { configured: false, fallback: true };
   }
-  return { configured: false, fallback: true };
+  configuredAdminKey = raw;
+  return { configured: true, fallback: false };
 }
 
 /**

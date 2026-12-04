@@ -18,12 +18,20 @@ import type { OpenAIChatRequest, OpenAIToolCall } from "../types/openai.js";
 import type { ClaudeCliAssistant, ClaudeCliResult, ClaudeCliStreamEvent } from "../types/claude-cli.js";
 
 /**
- * Check whether Claude CLI credentials exist at all. On a fresh container
- * with an empty /data volume, every request would otherwise run into the
- * CLI's onboarding/login failure - we can answer that upfront instead.
+ * Check whether Claude CLI credentials exist when CLAUDE_CONFIG_DIR is
+ * explicitly configured (e.g. a fresh Docker container with an empty /data
+ * volume). Skipped when ANTHROPIC_API_KEY or CLAUDE_BIN is set, or when
+ * CLAUDE_CONFIG_DIR is unset (macOS/Windows may store OAuth tokens in the OS
+ * keychain rather than JSON files).
  */
 function hasClaudeCredentials(): boolean {
-  const dir = process.env.CLAUDE_CONFIG_DIR || `${process.env.HOME}/.claude`;
+  if (process.env.ANTHROPIC_API_KEY || process.env.CLAUDE_BIN) {
+    return true;
+  }
+  const dir = process.env.CLAUDE_CONFIG_DIR;
+  if (!dir) {
+    return true;
+  }
   try {
     if (!existsSync(dir)) return false;
     return readdirSync(dir).some((f) => f.endsWith(".json"));
@@ -38,15 +46,13 @@ function hasClaudeCredentials(): boolean {
  * sees actionable steps directly in their chat client.
  */
 const AUTH_EXPIRED_MESSAGE = [
-  "Die Claude-Anmeldung auf dem Server ist abgelaufen – Anfragen sind derzeit nicht moeglich.",
+  "Claude CLI authentication on the server has expired — requests cannot be processed right now.",
   "",
-  "Neuanmeldung direkt ueber die Admin-API (kein Server-Zugriff noetig):",
-  "1. `POST /admin/relogin/start` (mit Admin-Key) – die Antwort enthaelt eine Login-URL.",
-  "2. URL im Browser oeffnen und die Anmeldung bestaetigen.",
-  "3. Den angezeigten Code per `POST /admin/relogin/complete` zurueckschicken.",
-  "4. Danach funktioniert dieser Chat sofort wieder – die neuen Tokens liegen persistent im Volume.",
-  "",
-  "Details: siehe DOCKER.md, Abschnitt 'Re-Login ohne Container-Zugriff'.",
+  "To re-authenticate via the Admin API (no SSH/container access required):",
+  "1. Call `POST /admin/relogin/start` (with your admin key) to get the login URL.",
+  "2. Open the URL in a browser and authorize your Claude account.",
+  "3. Submit the returned code via `POST /admin/relogin/complete`.",
+  "4. Chat requests will work again immediately once credentials are saved.",
 ].join("\n");
 
 /**
@@ -54,7 +60,7 @@ const AUTH_EXPIRED_MESSAGE = [
  * Claude Code has no client-executed tool protocol in --print mode, so tool
  * requests arrive as text; we convert them into OpenAI tool_calls.
  */
-function parseToolCall(text: string): { name: string; arguments: string } | null {
+export function parseToolCall(text: string): { name: string; arguments: string } | null {
   const m = text.match(/<tool_call>\s*(\{[\s\S]*?\})\s*<\/tool_call>/);
   if (!m) return null;
   try {
@@ -121,8 +127,6 @@ function resolveCliInput(body: OpenAIChatRequest): {
   if (existing) {
     const cliInput = openaiToCliDelta(body, existing.messageCount);
     cliInput.sessionId = existing.claudeSessionId;
-    // Effort is per-request, not per-session: honor it on resumed turns too
-    cliInput.effort = openaiToCli(body).effort;
     return { cliInput, sessionKey, resume: true };
   }
 
@@ -159,11 +163,13 @@ export async function handleChatCompletions(
       return;
     }
 
+    const requestedModel = body.model || "claude-sonnet-4";
+
     // Fresh container without any login: answer upfront instead of
     // letting the request run into the CLI's onboarding failure
     if (!hasClaudeCredentials()) {
       console.error("[Auth] No Claude credentials found - prompting admin to run the relogin flow");
-      const guidance = authExpiredResponse(requestId, "claude-sonnet-4");
+      const guidance = authExpiredResponse(requestId, requestedModel);
       if (stream) {
         res.setHeader("Content-Type", "text/event-stream");
         res.setHeader("Cache-Control", "no-cache");
@@ -176,10 +182,10 @@ export async function handleChatCompletions(
           model: guidance.model,
           choices: [
             { index: 0, delta: { role: "assistant", content: guidance.choices[0].message.content }, finish_reason: null },
-            { index: 0, delta: {}, finish_reason: "stop" },
           ],
         };
         res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+        res.write(`data: ${JSON.stringify(createDoneChunk(requestId, guidance.model))}\n\n`);
         res.write("data: [DONE]\n\n");
         res.end();
       } else {
@@ -194,9 +200,10 @@ export async function handleChatCompletions(
     const sessionCtx: SessionContext = { sessionKey, resume, messageCount: body.messages.length };
 
     // Stage attached images (OpenAI image_url blocks) as temp files and point
-    // the prompt at them - Claude Code reads them via its Read tool
+    // the prompt at them - Claude Code reads them via its Read tool.
+    // Skip when client tools are active because --tools "" disables Read.
     let stagedImages: string[] = [];
-    if (cliInput.images && cliInput.images.length > 0) {
+    if (!cliInput.hasClientTools && cliInput.images && cliInput.images.length > 0) {
       stagedImages = await stageImages(cliInput.images);
       delete cliInput.images; // don't hold base64 in memory longer than needed
       if (stagedImages.length > 0) {
@@ -211,7 +218,7 @@ export async function handleChatCompletions(
       if (stream) {
         await handleStreamingResponse(req, res, subprocess, cliInput, requestId, sessionCtx);
       } else {
-        await handleNonStreamingResponse(res, subprocess, cliInput, requestId, sessionCtx);
+        await handleNonStreamingResponse(res, subprocess, cliInput, requestId, sessionCtx, requestedModel);
       }
     } finally {
       if (stagedImages.length > 0) {
@@ -545,6 +552,7 @@ async function handleStreamingResponse(
             choices: [{ index: 0, delta: { role: "assistant", content: AUTH_EXPIRED_MESSAGE }, finish_reason: null }],
           };
           res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+          res.write(`data: ${JSON.stringify(createDoneChunk(requestId, lastModel))}\n\n`);
           res.write("data: [DONE]\n\n");
           res.end();
         }
@@ -569,10 +577,23 @@ async function handleStreamingResponse(
           clearSession(sessionCtx.sessionKey);
         }
         if (!res.writableEnded) {
-          // Abnormal exit without result - send error
-          res.write(`data: ${JSON.stringify({
-            error: { message: `Process exited with code ${code}`, type: "server_error", code: null },
-          })}\n\n`);
+          if (subprocess.hasAuthError()) {
+            console.error("[Auth] Claude CLI authentication expired - user notified in chat");
+            const chunk = {
+              id: `chatcmpl-${requestId}`,
+              object: "chat.completion.chunk",
+              created: Math.floor(Date.now() / 1000),
+              model: lastModel,
+              choices: [{ index: 0, delta: { role: "assistant", content: AUTH_EXPIRED_MESSAGE }, finish_reason: null }],
+            };
+            res.write(`data: ${JSON.stringify(chunk)}\n\n`);
+            res.write(`data: ${JSON.stringify(createDoneChunk(requestId, lastModel))}\n\n`);
+          } else {
+            // Abnormal exit without result - send error
+            res.write(`data: ${JSON.stringify({
+              error: { message: `Process exited with code ${code}`, type: "server_error", code: null },
+            })}\n\n`);
+          }
         }
       }
       if (!res.writableEnded) {
@@ -604,7 +625,8 @@ async function handleNonStreamingResponse(
   subprocess: ClaudeSubprocess,
   cliInput: ReturnType<typeof openaiToCli>,
   requestId: string,
-  sessionCtx: SessionContext
+  sessionCtx: SessionContext,
+  requestedModel: string
 ): Promise<void> {
   return new Promise((resolve) => {
     let finalResult: ClaudeCliResult | null = null;
@@ -637,7 +659,7 @@ async function handleNonStreamingResponse(
       }
       if (subprocess.hasAuthError()) {
         console.error("[Auth] Claude CLI authentication expired - user notified in chat");
-        res.json(authExpiredResponse(requestId, "claude-sonnet-4"));
+        res.json(authExpiredResponse(requestId, requestedModel));
         resolve();
         return;
       }
@@ -657,14 +679,12 @@ async function handleNonStreamingResponse(
           setSession(sessionCtx.sessionKey, cliInput.sessionId, sessionCtx.messageCount);
         }
         // Client-tool request? Convert <tool_call> text into OpenAI tool_calls
+        const baseResponse = cliResultToOpenai(finalResult, requestId);
         if (cliInput.hasClientTools) {
           const tc = parseToolCall(finalResult.result || "");
           if (tc) {
             res.json({
-              id: `chatcmpl-${requestId}`,
-              object: "chat.completion",
-              created: Math.floor(Date.now() / 1000),
-              model: "claude-sonnet-4",
+              ...baseResponse,
               choices: [{
                 index: 0,
                 message: {
@@ -678,19 +698,12 @@ async function handleNonStreamingResponse(
                 },
                 finish_reason: "tool_calls",
               }],
-              usage: {
-                prompt_tokens: finalResult.usage?.input_tokens || 0,
-                completion_tokens: finalResult.usage?.output_tokens || 0,
-                total_tokens:
-                  (finalResult.usage?.input_tokens || 0) +
-                  (finalResult.usage?.output_tokens || 0),
-              },
             });
             resolve();
             return;
           }
         }
-        res.json(cliResultToOpenai(finalResult, requestId));
+        res.json(baseResponse);
       } else {
         if (sessionCtx.resume && sessionCtx.sessionKey) {
           clearSession(sessionCtx.sessionKey);
@@ -698,7 +711,7 @@ async function handleNonStreamingResponse(
         if (!res.headersSent) {
           if (subprocess.hasAuthError()) {
             console.error("[Auth] Claude CLI authentication expired - user notified in chat");
-            res.json(authExpiredResponse(requestId, "claude-sonnet-4"));
+            res.json(authExpiredResponse(requestId, requestedModel));
           } else {
             res.status(500).json({
               error: {
