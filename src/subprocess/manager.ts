@@ -162,6 +162,18 @@ export function rejectedCount(): number {
 }
 
 /**
+ * Anthropic/Cloudflare block page instead of an API answer (seen during
+ * Anthropic outages): the CLI reports it as "Failed to authenticate. API
+ * Error: 403 Attention Required! | Cloudflare" or prints the HTML page. The
+ * login is fine - this must not be treated as an expired session.
+ */
+const UPSTREAM_BLOCK_RE = /attention required|just a moment\.\.\.|cloudflare|<!doctype html|<html[\s>]/i;
+
+export function isUpstreamBlock(text: string): boolean {
+  return UPSTREAM_BLOCK_RE.test(text);
+}
+
+/**
  * Detect authentication/authorization failures from CLI stderr or exit codes.
  * The CLI surfaces expired OAuth tokens as 401/authentication_error text on
  * stderr (there is no structured error type in stream-json), so we match the
@@ -169,10 +181,15 @@ export function rejectedCount(): number {
  */
 export function isAuthError(stderr: string, exitCode: number | null): boolean {
   if (exitCode === 401) return true;
+  // An outage page is no login problem (see isUpstreamBlock)
+  if (isUpstreamBlock(stderr)) return false;
   const text = stderr.toLowerCase();
   return (
     text.includes("authentication_error") ||
     text.includes("authentication failed") ||
+    text.includes("failed to authenticate") ||
+    text.includes("oauth session expired") ||
+    text.includes("could not be refreshed") ||
     (text.includes("401") && text.includes("unauthorized")) ||
     text.includes("oauth token has expired") ||
     text.includes("token expired") ||
@@ -655,6 +672,11 @@ export class ClaudeSubprocess extends EventEmitter {
    */
   hasAuthError(): boolean {
     return isAuthError(this.stderrBuffer, this.exitCode);
+  }
+
+  /** True if stderr shows an Anthropic/Cloudflare block page (outage) */
+  hasUpstreamBlock(): boolean {
+    return isUpstreamBlock(this.stderrBuffer);
   }
 
   /**
