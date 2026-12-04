@@ -24,6 +24,7 @@ import { openaiToCli, openaiToCliDelta } from "../adapter/openai-to-cli.js";
 import {
   cliResultToOpenai,
   createDoneChunk,
+  LastCallUsage,
 } from "../adapter/cli-to-openai.js";
 import { getSession, setSession, clearSession, rotateIfExhausted, markSuccess } from "../subprocess/session-store.js";
 import type { OpenAIChatRequest, OpenAIToolCall } from "../types/openai.js";
@@ -317,6 +318,9 @@ async function handleStreamingResponse(
     // When the client provides tools, Claude asks for them via a <tool_call>
     // text envelope - buffer text so we can convert it into real tool_calls
     const expectsClientTools = !!cliInput.hasClientTools;
+    // Usage of the last model call (= current context size) for the done chunk
+    const lastCallUsage = new LastCallUsage();
+    subprocess.on("message", (msg: unknown) => lastCallUsage.observe(msg));
 
     // Handle actual client disconnect (response stream closed)
     res.on("close", () => {
@@ -579,23 +583,7 @@ async function handleStreamingResponse(
         // Send final done chunk with finish_reason and usage data
         const doneChunk = createDoneChunk(requestId, lastModel);
         if (result.usage || result.modelUsage) {
-          const muValues = Object.values(result.modelUsage || {});
-          const promptTokens = result.usage?.input_tokens
-            || muValues.reduce((s, m) => s + (m.inputTokens || 0), 0);
-          const completionTokens = result.usage?.output_tokens
-            || muValues.reduce((s, m) => s + (m.outputTokens || 0), 0);
-          doneChunk.usage = {
-            prompt_tokens: promptTokens,
-            completion_tokens: completionTokens,
-            total_tokens: promptTokens + completionTokens,
-            // Prompt caching is automatic in Claude Code - surface the metrics
-            ...(result.usage?.cache_read_input_tokens
-              ? { cache_read_input_tokens: result.usage.cache_read_input_tokens }
-              : {}),
-            ...(result.usage?.cache_creation_input_tokens
-              ? { cache_creation_input_tokens: result.usage.cache_creation_input_tokens }
-              : {}),
-          };
+          doneChunk.usage = lastCallUsage.usage(result);
         }
         res.write(`data: ${JSON.stringify(doneChunk)}\n\n`);
         res.write("data: [DONE]\n\n");
@@ -807,6 +795,9 @@ async function handleNonStreamingResponse(
     //   }
     // });
 
+    const lastCallUsage = new LastCallUsage();
+    subprocess.on("message", (msg: unknown) => lastCallUsage.observe(msg));
+
     subprocess.on("result", (result: ClaudeCliResult) => {
       finalResult = result;
     });
@@ -838,7 +829,12 @@ async function handleNonStreamingResponse(
           setSession(sessionCtx.sessionKey, cliInput.sessionId, sessionCtx.messageCount);
         }
         // Client-tool request? Convert <tool_call> text into OpenAI tool_calls
-        const baseResponse = cliResultToOpenai(finalResult, requestId);
+        const baseResponse = cliResultToOpenai(
+          finalResult,
+          requestId,
+          undefined,
+          lastCallUsage.usage(finalResult)
+        );
         if (cliInput.hasClientTools) {
           const tc = parseToolCall(finalResult.result || "");
           if (tc) {
